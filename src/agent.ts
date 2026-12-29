@@ -133,6 +133,8 @@ import {
   lastReply,
   lastReplyTail,
   pullOwnerDefaults,
+  REPORT_EVIDENCE_ENTRIES,
+  REPORT_EVIDENCE_MS,
   workerDefaults,
 } from "./child-report";
 import { workerReportMessage } from "./child-report-message";
@@ -534,7 +536,13 @@ import {
   MCP_REFUSAL,
   MCP_UNAVAILABLE_PROMPT,
 } from "./mcp";
-import { attempt, rpc, OperationError, toolError } from "./operations";
+import { attempt, isMissingRpcMessage, rpc, OperationError, toolError } from "./operations";
+import {
+  deliveryAttempt,
+  durableObjectStorageReset,
+  rethrowDeliveryError,
+  retryDeliveryRpc,
+} from "./delivery-retry";
 import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
 import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
@@ -3083,13 +3091,18 @@ export class Agent extends DurableObject<Env> {
         whenBusy?: "steer" | "followUp";
         automated?: true;
       }) =>
-        this.env.AGENT.getByName("owner").deliverFrom(this.callerName(), input.to, {
-          requestId: input.requestId,
-          content: input.content,
-          ...(input.resumeTask !== undefined && { resumeTask: input.resumeTask }),
-          ...(input.whenBusy !== undefined && { whenBusy: input.whenBusy }),
-          ...(input.automated === true && { automated: true as const }),
-        }),
+        this.env.AGENT.getByName("owner").deliverFrom(
+          this.callerName(),
+          input.to,
+          {
+            requestId: input.requestId,
+            content: input.content,
+            ...(input.resumeTask !== undefined && { resumeTask: input.resumeTask }),
+            ...(input.whenBusy !== undefined && { whenBusy: input.whenBusy }),
+            ...(input.automated === true && { automated: true as const }),
+          },
+          true,
+        ),
     }),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
@@ -4603,7 +4616,7 @@ export class Agent extends DurableObject<Env> {
         this.role === "session"
           ? this.createChildInSessionObject(input, ownerSpawn)
           : this.createRemoteSession(input, ownerSpawn),
-      deliver: (publicId, message) => this.deliverToRemote(publicId, message),
+      deliver: (publicId, message, signal) => this.deliverToRemote(publicId, message, signal),
 
       status: (
         publicId: string,
@@ -6651,25 +6664,34 @@ export class Agent extends DurableObject<Env> {
       whenBusy?: "steer" | "followUp";
       automated?: true;
     },
+    signal?: AbortSignal,
+    senderRetries = false,
   ): Promise<DeliverAnswer> {
-    if (this.role === "session")
-      return this.env.AGENT.getByName("owner").remoteChildDeliver(
-        this.callerName(),
-        publicId,
-        message,
-      );
+    const deliver = async () => {
+      if (this.role === "session")
+        return this.env.AGENT.getByName("owner").remoteChildDeliver(
+          this.callerName(),
+          publicId,
+          message,
+          true,
+        );
 
-    this.ownerOnly();
+      this.ownerOnly();
 
-    const stub = await this.homeStub(publicId);
+      const stub = await this.homeStub(publicId);
 
-    if (!stub)
-      return {
-        ok: false,
-        error: `No session object hosts \`${publicId}\` (it was not spawned here).`,
-      };
+      if (!stub)
+        return {
+          ok: false as const,
+          error: `No session object hosts \`${publicId}\` (it was not spawned here).`,
+        };
 
-    return stub.deliver(message);
+      return stub.deliver(message);
+    };
+
+    return senderRetries || message.automated === true
+      ? deliver()
+      : retryDeliveryRpc(deliver, signal);
   }
 
   private async remoteStatus(
@@ -6727,19 +6749,21 @@ export class Agent extends DurableObject<Env> {
       whenBusy?: "steer" | "followUp";
       automated?: true;
     },
+    senderRetries = false,
   ): Promise<DeliverAnswer> {
     this.ownerOnly();
 
     if (!(await this.childOfParent(parentPublicId, publicId)))
       return { ok: false, error: `\`${publicId}\` was not spawned by \`${parentPublicId}\`.` };
 
-    return this.deliverToRemote(publicId, message);
+    return this.deliverToRemote(publicId, message, undefined, senderRetries);
   }
 
   async deliverFrom(
     fromPublicId: string,
     toId: string,
     message: DeliverFromInput,
+    senderRetries = false,
   ): Promise<DeliverFromAnswer> {
     this.ownerOnly();
 
@@ -6774,10 +6798,10 @@ export class Agent extends DurableObject<Env> {
       };
 
     if (target !== undefined)
-      return await this.deliverLocallyTo(target, String(toId), {
+      return this.deliverLocallyTo(target, String(toId), {
         ...decoded,
         resumeTask: edges.child ? decoded.resumeTask : undefined,
-      });
+      }).catch(rethrowDeliveryError);
 
     const publicId = parsePublicId(to);
 
@@ -6794,16 +6818,22 @@ export class Agent extends DurableObject<Env> {
     if (home !== sessionObjectName(publicId) || (!created && !edge && !publishedWorker))
       return { ok: false, error: noSuchSession(String(toId)) };
 
-    const answered = await this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
-      requestId: decoded.requestId,
-      content: decoded.content,
-      ...(parent === from &&
-        decoded.resumeTask !== undefined && { resumeTask: decoded.resumeTask }),
-      ...(decoded.whenBusy !== undefined && { whenBusy: decoded.whenBusy }),
-      ...(decoded.automated === true && { automated: true as const }),
+    const deliver = () =>
+      this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
+        requestId: decoded.requestId,
+        content: decoded.content,
+        ...(parent === from &&
+          decoded.resumeTask !== undefined && { resumeTask: decoded.resumeTask }),
+        ...(decoded.whenBusy !== undefined && { whenBusy: decoded.whenBusy }),
+        ...(decoded.automated === true && { automated: true as const }),
 
-      receipt: true,
-    });
+        receipt: true,
+      });
+
+    const answered =
+      senderRetries || decoded.automated === true
+        ? await deliver()
+        : await retryDeliveryRpc<DeliverAnswer>(deliver);
 
     const answer = Option.getOrUndefined(
       Schema.decodeUnknownOption(DeliverFromTargetAnswer)(answered),
@@ -6851,23 +6881,30 @@ export class Agent extends DurableObject<Env> {
         model === undefined ? undefined : modelUnavailable(model, connected, goModels);
 
       if (refused) return { ok: false, error: refused };
-    } catch {
+    } catch (error) {
+      const reset = durableObjectStorageReset(
+        error instanceof Error || Predicate.isString(error) ? error : undefined,
+      );
+
+      if (reset) throw reset;
+
       return { ok: false, error: messageNotTaken(toId) };
     }
 
     const status = await conversation.commit(async (tx) => {
-      const busy = await isWorking(tx, target);
+      const receipt = (await isWorking(tx, target)) ? "steered" : "started";
 
-      await deliverTaskInput(tx, conversation, {
+      const delivery = await deliverTaskInput(tx, conversation, {
         kind: "message",
         resumeTask: message.resumeTask,
         content: message.content,
         requestId: message.requestId,
         whenBusy: message.whenBusy ?? "steer",
         at: Date.now(),
+        receipt,
       });
 
-      return busy ? ("steered" as const) : ("started" as const);
+      return delivery.receipt ?? receipt;
     }, BACKGROUND_CONTEXT);
 
     return { ok: true, status };
@@ -7123,14 +7160,15 @@ export class Agent extends DurableObject<Env> {
         error: `This session has no parent recorded in \`owner\`: \`${input.childPublicId}\` was not spawned here.`,
       };
 
-    const child = await this.homeStub(input.childPublicId);
+    const evidence = await deadline(
+      this.homeStub(input.childPublicId).then(async (child) => {
+        const view = await child?.status(0, false, false, true);
 
-    const evidence = child
-      ? await child
-          .status(0)
-          .then((view) => ("evidence" in view ? (view.evidence ?? "") : ""))
-          .catch(() => "")
-      : "";
+        return view?.evidence ?? "";
+      }),
+      REPORT_EVIDENCE_MS,
+      "worker report evidence",
+    ).catch(() => "");
 
     const remoteParent = await this.remoteParentStub(parentPublicId);
 
@@ -7157,7 +7195,7 @@ export class Agent extends DurableObject<Env> {
       requestId: input.requestId,
       message: input.message,
       evidence,
-    });
+    }).catch(rethrowDeliveryError);
   }
 
   private async writeChildReport(
@@ -7178,7 +7216,9 @@ export class Agent extends DurableObject<Env> {
 
     await this.prepareWorkerResume(parent.id);
 
-    const delivered = await parent.commit(async (tx) => {
+    const requestId = `session-message:worker:${input.childPublicId}:${input.requestId}`;
+
+    const wake = await parent.commit(async (tx) => {
       const state = await tx.doc(Children, parent.id);
 
       const record = Object.values(state.children).find(
@@ -7202,16 +7242,27 @@ export class Agent extends DurableObject<Env> {
           evidence: redact(input.evidence ?? "", secrets),
         }),
 
-        requestId: `session-message:worker:${input.childPublicId}:${input.requestId}`,
+        requestId,
         whenBusy: "steer",
       });
 
       if (record && !delivery.duplicate) record.lastReportAt = now;
 
-      return delivery;
+      if (!delivery.duplicate) return "new";
+
+      if (delivery.status !== "delivered") return;
+
+      const submission = await tx.submissionByRequest(parent.id, requestId);
+
+      if (submission?.status === "queued" || submission?.status === "placed") return "pending";
     }, BACKGROUND_CONTEXT);
 
-    if (!delivered.duplicate) await Effect.runPromise(this.arm({ active: true }));
+    if (wake === "new") await Effect.runPromise(this.arm({ active: true }));
+
+    if (wake === "pending") {
+      await Effect.runPromise(this.arm({ ...this.harness.wake(), active: true }));
+      this.harness.resume();
+    }
 
     return {
       ok: true as const,
@@ -7233,7 +7284,7 @@ export class Agent extends DurableObject<Env> {
     if (!(await this.spawnedByThis(decoded.childPublicId)))
       return { ok: false as const, error: "That session is not one this one spawned." };
 
-    return this.writeChildReport(conversation, decoded);
+    return this.writeChildReport(conversation, decoded).catch(rethrowDeliveryError);
   }
 
   async submitChildRunFailed(input: ChildRunFailedNotice): Promise<RunFailedAnswer> {
@@ -8280,7 +8331,13 @@ export class Agent extends DurableObject<Env> {
       const model = agent.model?.modelId;
 
       return model === undefined ? undefined : modelUnavailable(model, connected, goModels);
-    } catch {
+    } catch (error) {
+      const reset = durableObjectStorageReset(
+        error instanceof Error || Predicate.isString(error) ? error : undefined,
+      );
+
+      if (reset) throw reset;
+
       return messageNotTaken(publicId);
     }
   }
@@ -8329,7 +8386,7 @@ export class Agent extends DurableObject<Env> {
             };
         }
 
-        const conversation = yield* attempt("session.deliver.open", () =>
+        const conversation = yield* deliveryAttempt("session.deliver.open", () =>
           this.harness.conversation(adopted.conversation, BACKGROUND_CONTEXT),
         );
 
@@ -8347,12 +8404,18 @@ export class Agent extends DurableObject<Env> {
           if (unavailable) return { ok: false as const, error: unavailable };
         }
 
-        yield* Effect.promise(() => this.prepareWorkerResume(adopted.conversation));
+        yield* Effect.promise(() =>
+          this.prepareWorkerResume(adopted.conversation).catch(rethrowDeliveryError),
+        );
 
-        const status = yield* attempt("session.deliver.submit", () =>
+        const status = yield* deliveryAttempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
-            const busy =
-              input.receipt === true ? await isWorking(tx, adopted.conversation) : undefined;
+            const receipt =
+              input.receipt === true
+                ? (await isWorking(tx, adopted.conversation))
+                  ? "steered"
+                  : "started"
+                : undefined;
 
             if (input.automated === true) {
               await conversation.submit(tx, {
@@ -8362,21 +8425,21 @@ export class Agent extends DurableObject<Env> {
                 whenBusy: input.whenBusy ?? "steer",
               });
             } else {
-              await deliverTaskInput(tx, conversation, {
+              const delivery = await deliverTaskInput(tx, conversation, {
                 kind: "message",
                 resumeTask: input.resumeTask,
                 content: input.content,
                 requestId: input.requestId,
                 whenBusy: input.whenBusy ?? "steer",
                 at: Date.now(),
+                receipt,
               });
+
+              if (delivery.receipt === "steered" || delivery.receipt === "started")
+                return delivery.receipt;
             }
 
-            return busy === undefined
-              ? undefined
-              : busy
-                ? ("steered" as const)
-                : ("started" as const);
+            return receipt;
           }, BACKGROUND_CONTEXT),
         );
 
@@ -8385,7 +8448,7 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  status(lines = 12, stateOnly = false, includeModel = false) {
+  status(lines = 12, stateOnly = false, includeModel = false, reportEvidenceOnly = false) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         this.sessionOnly();
@@ -8424,7 +8487,10 @@ export class Agent extends DurableObject<Env> {
           };
 
         const entries = yield* attempt("session.status.transcript", () =>
-          this.recentEntries(adopted.conversation, EVIDENCE_SCAN_ENTRIES),
+          this.recentEntries(
+            adopted.conversation,
+            reportEvidenceOnly ? REPORT_EVIDENCE_ENTRIES : EVIDENCE_SCAN_ENTRIES,
+          ),
         );
 
         const workspace = yield* attempt("session.status.workspace", () =>
@@ -8466,6 +8532,8 @@ export class Agent extends DurableObject<Env> {
           }),
           secrets,
         );
+
+        if (reportEvidenceOnly) return { state, tail: [], evidence };
 
         const reply = lastReply(entries);
 
@@ -10339,11 +10407,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   private isMissingRpc(error: Error): boolean {
-    return (
-      error instanceof TypeError &&
-      (error.message.includes("does not implement the method") ||
-        error.message.includes('does not implement "'))
-    );
+    return error instanceof TypeError && isMissingRpcMessage(error.message);
   }
 
   private async runCreationAnswer(
@@ -10640,7 +10704,7 @@ export class Agent extends DurableObject<Env> {
     const shell = {
       name: "shell",
       description:
-        "Run a bash command (bash -lc, so bash syntax such as arrays, brace expansion and ${PIPESTATUS[0]} works) in the active repository's isolated Linux checkout. Commands start in /workspace/repo (or /workspace when no repo is selected), so no cd is needed. Dependency setup runs in the background: use workspace action wait_for_dependencies before builds, tests, starting a dev server, or changing dependency inputs; file reads and ordinary shell commands do not wait. Use workspace checkout to switch repositories in this same conversation; other live checkouts are preserved. Git credentials stay outside the container. The checkout is a blobless partial clone: it has the full commit history and origin/<default branch>, so HEAD^, merge bases and git log work, and file contents of older commits download on demand; don't fetch with --depth or --shallow-since, which make it shallow. A repository whose history is too large to fetch in time gets only its latest commit instead: then `git rev-parse --is-shallow-repository` prints true and `git fetch --deepen=<n> origin` adds history. Setup installs the toolchains a repository declares: Node, Go (go.mod, .go-version) and Terraform (.terraform-version, required_version), also from .tool-versions or mise.toml. Repository sandboxes can reach only package registries (npm, Go modules, Terraform, PyPI), raw.githubusercontent.com, Playwright's browser download CDN and configured network hosts; a sandbox with no repository has no network access. To read a web page, use web_fetch rather than curl. Node's built-in TypeScript support only strips types, so plain `node` can't run .ts files that use TypeScript-only syntax (parameter properties, enums, namespaces); run them through the repository's own test runner or TypeScript tooling (see its package.json scripts), for example a throwaway test file. For browser automation or browser tests, use the Chrome DevTools endpoint at http://browser.workspace (Cloudflare Browser Run; /json/version names its WebSocket) instead of installing a browser. Output streams live while a command runs; the result keeps the last 32 KiB of stdout and of stderr. A command still running after its timeout (default 2 minutes) moves to the background instead of being stopped: the result has its output so far, exitCode null and a background job id, and it keeps running (stopped after " +
+        "Run a bash command (bash -lc, so bash syntax such as arrays, brace expansion and ${PIPESTATUS[0]} works) in the active repository's isolated Linux checkout. Commands start in /workspace/repo (or /workspace when no repo is selected), so no cd is needed. Dependency setup runs in the background: use workspace action wait_for_dependencies before builds, tests, starting a dev server, or changing dependency inputs; file reads and ordinary shell commands do not wait. Use workspace checkout to switch repositories in this same conversation; other live checkouts are preserved. Git credentials stay outside the container. The checkout is a blobless partial clone: it has the full commit history and origin/<default branch>, so HEAD^, merge bases and git log work, and file contents of older commits download on demand; don't fetch with --depth or --shallow-since, which make it shallow. A repository whose history is too large to fetch in time gets only its latest commit instead: then `git rev-parse --is-shallow-repository` prints true and `git fetch --deepen=<n> origin` adds history. Setup installs the toolchains a repository declares: Node, Go (go.mod, .go-version) and Terraform (.terraform-version, required_version), also from .tool-versions or mise.toml. Repository sandboxes can reach only package registries (npm, Go modules, Terraform, PyPI), raw.githubusercontent.com, Playwright's browser download CDN and configured network hosts; a sandbox with no repository has no network access. To read a web page, use web_fetch rather than curl. Node's built-in TypeScript support only strips types, so plain `node` can't run .ts files that use TypeScript-only syntax (parameter properties, enums, namespaces); run them through the repository's own test runner or TypeScript tooling (see its package.json scripts), for example a throwaway test file. For browser automation or browser tests, use the Chrome DevTools endpoint at http://browser.workspace (Cloudflare Browser Run; /json/version names its WebSocket) instead of installing a browser. The browser does not share the sandbox loopback: to reach a sandbox server, connect to ws://browser.workspace/devtools/browser?port=PORT and browse http://sandbox.workspace (no port in the URL). Output streams live while a command runs; the result keeps the last 32 KiB of stdout and of stderr. A command still running after its timeout (default 2 minutes) moves to the background instead of being stopped: the result has its output so far, exitCode null and a background job id, and it keeps running (stopped after " +
         String(SHELL_JOB_MAX_SECONDS / 3600) +
         " hours). Pass background: true to start a long test suite or build there at once. Either way you are told in this session when it finishes, with its exit code and the end of its output, so keep working on what doesn't depend on it (other tools work meanwhile) or end your turn; never poll with sleep, tail or shell_jobs status in a loop. Up to " +
         String(SHELL_JOB_LIMIT) +
@@ -10955,7 +11019,7 @@ export class Agent extends DurableObject<Env> {
       description:
         `${githubWrapper}. ` +
         "Publish screenshot evidence with upload_screenshot: repository, open PR number, image (the r2:// reference returned in preview screenshot text), and caption (e.g. Before — desktop 1280×800). This copies that image to a PUBLIC R2 URL that expires after 30 days and returns image_url and markdown; it does not post anything to the PR. Put the images in the PR description: read_pull_request, then update_pull_request with the whole existing body plus a Screenshots section using the returned markdown. When a session changes visible UI in a public repository and has taken preview screenshots of it, publish them in that PR's description by default; for a private or internal repository (or unknown visibility), or other images, only when the user or repository guidance asks, since the URL is public. Inspect each image for secrets or private data first. Other conversation images remain private. " +
-        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Use list_workflow_runs (repository, optional workflow file name or ID, branch, head_sha, event, page, per_page) to find GitHub Actions runs not attached to a pull request, such as a deploy after a merge. Pages default to 10 runs (max 25); next_page is null when there are no more. head_sha must be a full 40-character hex SHA. Pass its run ID to list_workflow_jobs, then a job ID to read_job_log. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere; " +
+        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. An explicitly reported symlink returns its path and target. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn, and symlink_indices, when present, gives zero-based indices in the current page of paths; no App connection, approved account or sandbox checkout is needed for public reads. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Use list_workflow_runs (repository, optional workflow file name or ID, branch, head_sha, event, page, per_page) to find GitHub Actions runs not attached to a pull request, such as a deploy after a merge. Pages default to 10 runs (max 25); next_page is null when there are no more. head_sha must be a full 40-character hex SHA. Pass its run ID to list_workflow_jobs, then a job ID to read_job_log. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere; " +
         jobLogOffset +
         ". A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Look at a pull request's images with list_pull_request_images (repository, number, page?): up to 4 pictures from the description, discussion comments, reviews and review threads, as images you can see, each with where it appeared, its alt text and its author's trusted flag; read_pull_request and list_pull_request_comments only count them. Never merges, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (read_pull_request and list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate comments or reviews. " +
         "close_pull_request (repository, number, comment?) closes an open PR Dolly opened; only the opening session, its parent or the Dolly chief may use it, never a read-only or automatic review session. An optional comment (at most 32,768 characters) is posted before closing; if posting fails, closing is not attempted. Closed and merged PRs are refused without commenting. " +
@@ -11028,7 +11092,9 @@ export class Agent extends DurableObject<Env> {
     const workspaceTool = {
       name: "workspace",
       description:
-        "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body and opens the pull request as a draft (or a normal one where GitHub offers no drafts); see github mark_pull_request_ready for when it is ready. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Switch back with attach or checkout. Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
+        "Work across repositories in this conversation. Always supply action. checkout/attach require repository (optional ref), commit requires message (at most 1,000 characters: put longer detail in the pull request body), and open_pull_request requires title and body and opens the pull request as a draft (or a normal one where GitHub offers no drafts); see github mark_pull_request_ready for when it is ready. Checkout returns as soon as Git is ready; dependencies and cache publication continue in the background. Use wait_for_dependencies before builds, tests, preview startup or editing dependency inputs; it returns ready, or warning with setup errors and dependencies: installed (only the repository's .agents/setup failed; dependencies are in place) or failed (dependencies are unavailable). When the user mentions another repository, use action repositories to resolve its enrolled name, then action attach with owner/repo or a unique enrolled short name. Ask if a name is ambiguous. Attach creates or activates an isolated checkout without replacing the optional primary repository or disturbing other live checkouts. Shell, read_file, write_file, edit_file, status, diff, commit, push and open_pull_request use the active repository. Each repository has its own sandbox; files are not shared between checkouts. Omit ref or pass an exact match for the configured base ref or working branch to reuse an existing checkout. Reuse does not switch, resolve or verify HEAD or refresh a remote branch; run git rev-parse HEAD to see the current commit. " +
+        "To read another commit without switching, use git fetch origin <full sha> or git fetch origin refs/pull/<N>/head, pin the fetched SHA, then use git show or git diff. To test trusted code, use git worktree add --detach <path> <sha> with a fresh sibling path outside the checkout, install dependencies there from scratch (never symlink or copy node_modules), and remove it with git worktree remove <path>. " +
+        "Checkout sets a primary only if none exists. Never require a new conversation just to use another repo. diagnostics works even when checkout fails and reports the last saved turn and any save error. Files are saved once at the end of an answered agent turn, not after each command. restart bypasses checkout, discards changes since the last successful save, and restores that snapshot on the next repository tool. Use only after explicit user confirmation and supply discardUncheckpointed=true. Missing or expired snapshots fail closed; no saved snapshot means a fresh checkout of the configured ref. Mutations are not automatically replayed; inspect state after interruption. " +
         `In a public repository, commit messages, pushed changes and the pull request title and body are public. ${PUBLIC_WRITE_RULE} commit fails with names_private_repository when its message names a repository the App can reach that isn't public, and any push (workspace push, open_pull_request or git push from the shell) is refused when a pushed commit's message or added lines do.`,
       parameters: workspaceSchema,
       replay: "unsafe",
@@ -11394,11 +11460,11 @@ export class Agent extends DurableObject<Env> {
       {
         name: "preview",
         description:
-          "Private, opt-in dev-server previews in the active repository's sandbox. Use when the user asks for a preview, screenshot, or browser verification, or to capture a visible UI change for its PR. start requires command (run with bash) and port (1024–65535); run workspace wait_for_dependencies first, bind the server to 0.0.0.0 on that same port and keep it in the foreground. start waits up to 30 seconds: ready true means the server answered; a slow server is left running with ready false and state starting (not an error), so call status until ready is true, or screenshot, which waits up to 60 more seconds for it. Don't start again while one is running: stop it first. A preview expires 15 minutes after start and ends when the sandbox restarts; screenshot and status then say which happened, so start it again. screenshot captures a relative path (default /), optional width/height in CSS pixels (200–2560), scale (device pixel ratio 1–3, default 1; 2 for retina) and waitFor CSS selector, using Cloudflare Browser Run; no public URL exists. The page's WebSockets to its own origin (ws://, no port) reach the dev server, text and binary with close codes, also from dedicated workers but not shared or service workers; they connect through the ingress Worker with a single-use ticket, so they need the ingress URL set in Settings > GitHub, and the result's webSocketErrors names any the preview could not route. The dev server sees Host localhost, and the page's own Origin and Referer as http://localhost, so same-origin checks pass, for WebSockets too. Cookies round-trip within one screenshot (each uses a fresh browser, so sign in with path or actions in that same call): Set-Cookie loses Secure, Domain and Partitioned, SameSite=None becomes Lax, and __Host-/__Secure- cookies are stored under other names and renamed back on requests, so page scripts reading document.cookie see the stored names. Optional actions (at most 10) run in order after waitFor and before capture: {click: selector}, {type: {selector, text}} (appends to a focused input, textarea or contenteditable), {press: key} (Enter, Escape, Tab, Backspace, Delete, Space, arrows, Home, End, PageUp, PageDown or one character), {waitFor: selector} (up to 15 s) and {wait: ms} (up to 5000); click and type wait up to 5 s for a visible, uncovered element, for example [{click: \"button[aria-label='Open menu']\"}, {waitFor: \"[role=menu]\"}]. A failed action names its number and why (no match, hidden, covered by another element, not editable) and takes no screenshot. Its errors say whether the page never loaded or loaded without the selector, with the final URL, title and the start of the page text; give waitFor only for an element the page really renders. External browser requests are limited to the workspace's configured network hosts. status returns ready, state, why no preview is running, and bounded server logs; stop revokes access and stops only the dev server, preserving workspace files. Never start a server via shell backgrounding for this workflow.",
+          "Private, opt-in dev-server previews in the active repository's sandbox. Use when the user asks for a preview, screenshot, or browser verification, or to capture a visible UI change for its PR. start requires command (run with bash) and port (1024–65535); run workspace wait_for_dependencies first, bind the server to 0.0.0.0 on that same port and keep it in the foreground. start waits up to 30 seconds: ready true means the server answered; a slow server is left running with ready false and state starting (not an error), so call status until ready is true, or screenshot, which waits up to 60 more seconds for it. Don't start again while one is running: stop it first. A preview expires 15 minutes after start and ends when the sandbox restarts; screenshot and status then say which happened, so start it again. screenshot captures a relative path (default /), optional width/height in CSS pixels (200–2560), scale (device pixel ratio 1–3, default 1; 2 for retina) and waitFor CSS selector, using Cloudflare Browser Run; no public URL exists. The page's WebSockets to its own origin (ws://, no port) reach the dev server, text and binary with close codes, also from dedicated workers but not shared or service workers; they connect through the ingress Worker with a single-use ticket, so they need the ingress URL set in Settings > GitHub, and the result's webSocketErrors names any the preview could not route. The dev server sees Host localhost, and the page's own Origin and Referer as http://localhost, so same-origin checks pass, for WebSockets too. Cookies round-trip within one screenshot (each uses a fresh browser, so sign in with path or actions in that same call): Set-Cookie loses Secure, Domain and Partitioned, SameSite=None becomes Lax, and __Host-/__Secure- cookies are stored under other names and renamed back on requests, so page scripts reading document.cookie see the stored names. Script-set Secure cookies are dropped on the preview's HTTP origin; set them with Set-Cookie or use a plain dev cookie. Optional actions (at most 10) run in order after waitFor and before capture: {click: selector}, {type: {selector, text}} (appends to a focused input, textarea or contenteditable), {press: key} (Enter, Escape, Tab, Backspace, Delete, Space, arrows, Home, End, PageUp, PageDown or one character), {waitFor: selector} (up to 15 s) and {wait: ms} (up to 5000); click and type wait up to 5 s for a visible, uncovered element, for example [{click: \"button[aria-label='Open menu']\"}, {waitFor: \"[role=menu]\"}]. A failed action names its number and why (no match, hidden, covered by another element, not editable) and takes no screenshot. Its errors say whether the page never loaded or loaded without the selector, with the final URL, title and the start of the page text; give waitFor only for an element the page really renders. External browser requests are limited to the workspace's configured network hosts. status returns ready, state, why no preview is running, and bounded server logs; stop revokes access and stops only the dev server, preserving workspace files. Never start a server via shell backgrounding for this workflow.",
         parameters: Schema.toJsonSchemaDocument(PreviewToolInput).schema,
         replay: "unsafe",
         executionMode: "sequential",
-        execute: async (input: typeof PreviewRequest.Type, api) => {
+        execute: async (input: typeof PreviewRequest.Type, api, context) => {
           const parsed = Schema.decodeUnknownSync(PreviewRequest)(input);
 
           const state = await this.harness.snapshot(
@@ -11446,6 +11512,7 @@ export class Agent extends DurableObject<Env> {
                 parsed,
                 active?.config.networkHosts,
                 { key: socketKey, hostname: sockets?.hostname },
+                context.abortSignal,
               );
             } catch (error) {
               if (!(error instanceof GuidanceError)) throw error;
@@ -11918,13 +11985,18 @@ export class Agent extends DurableObject<Env> {
               return undefined;
             }
 
-            const files = await instructionFiles(this.env, audience);
+            const { sections: files, refusalReason } = await instructionFiles(
+              this.env,
+              audience,
+              context.abortSignal,
+            );
+
             const epoch = await api.snapshot(InstructionContext, api.conversationId, context);
 
-            if (files.some(({ status }) => status === "unavailable")) {
+            if (refusalReason !== undefined) {
               this.stageInstructionRefusal(api.taskId, {
                 kind: "decline",
-                code: "storage_unavailable",
+                code: refusalReason,
               });
 
               return { decline: true };
@@ -11974,7 +12046,7 @@ export class Agent extends DurableObject<Env> {
           telemetry: this.instructionTelemetry,
           models: this.instructionRequests.wrap(
             models,
-            (session, purpose) => this.checkInstructionEpoch(session, purpose),
+            (session, purpose, signal) => this.checkInstructionEpoch(session, purpose, signal),
             () =>
               this.role === "session" &&
               this.adopted !== undefined &&
@@ -22421,6 +22493,7 @@ export class Agent extends DurableObject<Env> {
   private declineInstructionFence(
     purpose: "summary" | "deferred",
     code?: InstructionRefusalReason,
+    detail = INSTRUCTIONS_UNAVAILABLE,
   ) {
     const task = this.instructionPhase.getStore();
 
@@ -22428,13 +22501,10 @@ export class Agent extends DurableObject<Env> {
       this.stageInstructionRefusal(task, {
         kind: "model_error",
         code: code ?? "revision_or_rpc_failure",
-        detail:
-          purpose === "summary"
-            ? `Summarization failed: ${INSTRUCTIONS_UNAVAILABLE}`
-            : INSTRUCTIONS_UNAVAILABLE,
+        detail: purpose === "summary" ? `Summarization failed: ${detail}` : detail,
       });
 
-    return INSTRUCTIONS_UNAVAILABLE;
+    return detail;
   }
 
   private async requireInstructionAudience(
@@ -22461,15 +22531,25 @@ export class Agent extends DurableObject<Env> {
     context: Context,
     refuse: (code: InstructionRefusalReason) => void,
   ) {
-    const files = await instructionFiles(this.env, audience);
+    const { sections: files, refusalReason } = await instructionFiles(
+      this.env,
+      audience,
+      context.abortSignal,
+    );
 
-    if (files.some(({ status }) => status === "unavailable")) {
-      refuse("storage_unavailable");
+    if (refusalReason !== undefined) {
+      refuse(refusalReason);
       throw new Error(INSTRUCTIONS_UNAVAILABLE);
     }
 
     const revisions = policyRevisions(files);
-    const resolved = await this.applyPolicyEpoch(id, revisions, messages, context);
+
+    const resolved = await this.applyPolicyEpoch(id, revisions, messages, context).catch(
+      (error) => {
+        refuse("epoch");
+        throw error;
+      },
+    );
 
     const sections = this.composeInstructionSections(
       holdInstructionNotes(files, resolved.state),
@@ -22748,7 +22828,7 @@ export class Agent extends DurableObject<Env> {
       this.instructionAudience(conversation.id),
     );
 
-    const files = await instructionFiles(this.env, audience);
+    const { sections: files } = await instructionFiles(this.env, audience);
 
     if (!audience.allowed)
       return { status: "not-applied" as const, sections: files, reason: audience.reason };
@@ -22907,7 +22987,11 @@ export class Agent extends DurableObject<Env> {
       .finally(() => this.releaseRequestEpoch(id, writing));
   }
 
-  private async checkInstructionEpoch(session: string, purpose: "summary" | "deferred") {
+  private async checkInstructionEpoch(
+    session: string,
+    purpose: "summary" | "deferred",
+    signal?: AbortSignal,
+  ) {
     const match = /^dolly:(\d+):(\d+):/.exec(session);
 
     const id =
@@ -22922,29 +23006,23 @@ export class Agent extends DurableObject<Env> {
     const stale = "Context changed; the previous model result was discarded.";
 
     try {
-      const [epoch, { audience, files }] = await Promise.all([
+      const [epoch, { sections: files, refusalReason }] = await Promise.all([
         this.settleInstructionReset(id, BACKGROUND_CONTEXT),
-        this.instructionAudience(id).then(async (audience) => ({
-          audience,
-          files: await instructionFiles(this.env, audience),
-        })),
+        this.instructionAudience(id).then((audience) =>
+          instructionFiles(this.env, audience, signal),
+        ),
       ]);
 
       const provider = await this.harness.snapshot(ProviderDoc, id, BACKGROUND_CONTEXT);
 
-      if (files.some(({ status }) => status === "unavailable")) {
-        return this.declineInstructionFence(
-          purpose,
-          audience.uncertain ? audience.refusalReason : "storage_unavailable",
-        );
-      }
+      if (refusalReason !== undefined) return this.declineInstructionFence(purpose, refusalReason);
 
       if (
         provider?.sessionId !== session ||
         epoch.pending !== undefined ||
         !samePolicy(epoch.revisions ?? [], policyRevisions(files))
       )
-        return stale;
+        return this.declineInstructionFence(purpose, "epoch", stale);
 
       if (purpose === "summary" && epoch.boundary !== undefined) {
         const boundary = epoch.boundary;
@@ -22966,11 +23044,13 @@ export class Agent extends DurableObject<Env> {
             return Result.isSuccess(result) && result.success.tail < boundary;
           })
         )
-          return stale;
+          return this.declineInstructionFence(purpose, "epoch", stale);
       }
 
       return null;
     } catch {
+      signal?.throwIfAborted();
+
       return this.declineInstructionFence(purpose, "revision_or_rpc_failure");
     }
   }

@@ -15,7 +15,7 @@ import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { INSTRUCTIONS_UNAVAILABLE, InstructionContext } from "../src/instruction-context";
 import { TRANSIENT_RETRIES } from "../src/model-defaults";
 import { InstructionRequests } from "../src/instruction-models";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { CHIEF_KEY } from "../src/chief";
 import { Agent } from "../src/agent";
 import { GitHubThreads } from "../src/github-inbox";
@@ -875,8 +875,290 @@ it.each([false, true])(
   },
 );
 
+const PREFLIGHT_HEAD = "v1/global/AGENTS/head";
+const instructionGetError = () => new Error("R2 GET failed: 503 Service Unavailable");
+
+async function instructionBucket(id: string) {
+  return runInDurableObject(await agentFor(env, id), (agent) => {
+    const bucket = agent["env"].INSTRUCTIONS;
+    const original = bucket.get.bind(bucket);
+
+    const conditional: { get(key: string, options?: R2GetOptions): Promise<R2Object | null> } =
+      bucket;
+
+    return { bucket, original, get: vi.spyOn(conditional, "get") };
+  });
+}
+
+it("uses the fresh revision after an R2 read fails and sends only one generation request", async () => {
+  const id = await claudeSession();
+  const previous = await editInstruction(id, "global", "AGENTS", null, "PREFLIGHT_OLD_POLICY");
+
+  const requests = capturePolicyPayloads((round) =>
+    claude([{ type: "text", text: `Policy response ${round}` }], "end_turn"),
+  );
+
+  await prompt(id, "Load the original policy");
+  await finished(id, "Policy response 1");
+  expect(occurrences(requests[0], "PREFLIGHT_OLD_POLICY")).toBe(1);
+
+  const { bucket, get, original } = await instructionBucket(id);
+  const fresh = "PREFLIGHT_FRESH_POLICY";
+  let attempts = 0;
+
+  get.mockImplementation(async (key, options) => {
+    if (key === PREFLIGHT_HEAD && ++attempts === 1) {
+      const binding = { get: original, put: bucket.put.bind(bucket) };
+
+      const saved = await instructions.writeFile({ INSTRUCTIONS: binding }, "global", "AGENTS", {
+        base: previous,
+        reason: "Edit during the failed read",
+        text: fresh,
+        actor: { kind: "owner" },
+      });
+
+      expect(saved.kind).toBe("ok");
+      throw instructionGetError();
+    }
+
+    return original(key, options);
+  });
+
+  await prompt(id, "Use the updated policy");
+  await finished(id, "Policy response 2");
+  expect(attempts).toBe(2);
+  expect(requests).toHaveLength(2);
+  expect(occurrences(requests[1], fresh)).toBe(1);
+  expect(occurrences(requests[1], "PREFLIGHT_OLD_POLICY")).toBe(0);
+});
+
+it("uses an instruction head that succeeds after the two-second retry budget", async () => {
+  const id = await claudeSession();
+  const policy = "PREFLIGHT_SLOW_BUT_READABLE_POLICY";
+  await editInstruction(id, "global", "AGENTS", null, policy);
+  const { get, original } = await instructionBucket(id);
+  const refusals = captureInstructionRefusals();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Response after the slow read" }], "end_turn"),
+  );
+
+  get.mockImplementation(async (key, options) => {
+    if (key === PREFLIGHT_HEAD) await new Promise((resolve) => setTimeout(resolve, 2_500));
+
+    return original(key, options);
+  });
+
+  await prompt(id, "Wait for the instruction head");
+  await finished(id, "Response after the slow read", 8_000);
+  expect(get.mock.calls.filter(([key]) => key === PREFLIGHT_HEAD)).toHaveLength(1);
+  expect(requests).toHaveLength(1);
+  expect(occurrences(requests[0], policy)).toBe(1);
+  expect(refusals()).toEqual([]);
+});
+
+it("does not retry or send a model request when a failed R2 read spends the retry budget", async () => {
+  const id = await claudeSession();
+  const { get, original } = await instructionBucket(id);
+  const refusals = captureInstructionRefusals();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Unexpected response" }], "end_turn"),
+  );
+
+  let attempts = 0;
+
+  get.mockImplementation(async (key, options) => {
+    if (key === PREFLIGHT_HEAD && ++attempts === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      throw instructionGetError();
+    }
+
+    return original(key, options);
+  });
+
+  await prompt(id, "Wait for the instruction head");
+  await finished(id, INSTRUCTIONS_UNAVAILABLE, 8_000);
+  expect(attempts).toBe(1);
+  expect(requests).toHaveLength(0);
+  expect(refusals()).toEqual([
+    ['{"event":"instruction_request_refused","reason":"storage_transient_exhausted"}'],
+  ]);
+});
+
+it("reloads an R2 head when its body read fails and sends the instructions once", async () => {
+  const id = await claudeSession();
+  const policy = "PREFLIGHT_READABLE_AFTER_BODY_FAILURE";
+  await editInstruction(id, "global", "AGENTS", null, policy);
+  const { get, original } = await instructionBucket(id);
+  const refusals = captureInstructionRefusals();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Response after body recovery" }], "end_turn"),
+  );
+
+  let attempts = 0;
+
+  const bodyFailure = vi.fn(async () => {
+    throw new Error("R2 text failed: 503 Service Unavailable");
+  });
+
+  get.mockImplementation(async (key, options) => {
+    const object = await original(key, options);
+
+    if (key !== PREFLIGHT_HEAD) return object;
+
+    if (object === null || !("body" in object)) throw new Error("Missing fixture head body");
+
+    if (++attempts === 1) vi.spyOn(object, "text").mockImplementation(bodyFailure);
+
+    return object;
+  });
+
+  await prompt(id, "Read the full instruction head");
+  await finished(id, "Response after body recovery");
+  expect(bodyFailure).toHaveBeenCalledOnce();
+  expect(attempts).toBe(2);
+  expect(requests).toHaveLength(1);
+  expect(occurrences(requests[0], policy)).toBe(1);
+  expect(refusals()).toEqual([]);
+});
+
+it.each(["storage", "forbidden", "schema", "etag", "absent"] as const)(
+  "distinguishes an unreadable R2 instruction head from an absent one (%s)",
+  async (failure) => {
+    const id = await claudeSession();
+
+    const requests = capturePolicyPayloads((round) =>
+      claude([{ type: "text", text: `Head response ${round}` }], "end_turn"),
+    );
+
+    if (failure !== "absent") {
+      await editInstruction(id, "global", "AGENTS", null, "PREFLIGHT_CACHED_POLICY");
+      await prompt(id, "Prime the previous instruction context");
+      await finished(id, "Head response 1");
+      expect(occurrences(requests[0], "PREFLIGHT_CACHED_POLICY")).toBe(1);
+    }
+
+    const { bucket, get, original } = await instructionBucket(id);
+    const refusals = captureInstructionRefusals();
+    let attempts = 0;
+
+    if (failure === "schema" || failure === "etag")
+      await bucket.put(PREFLIGHT_HEAD, JSON.stringify({ invalid: failure }));
+
+    get.mockImplementation(async (key, options) => {
+      if (key !== PREFLIGHT_HEAD) return original(key, options);
+      attempts++;
+
+      if (failure === "storage") throw instructionGetError();
+
+      if (failure === "forbidden") throw new Error("R2 GET failed: 403 Forbidden");
+
+      if (failure === "etag") return original(key, { onlyIf: { etagMatches: "wrong-etag" } });
+
+      return original(key, options);
+    });
+
+    await prompt(id, "Try the current head");
+
+    if (failure === "absent") {
+      await finished(id, "Head response 1");
+      expect(requests).toHaveLength(1);
+      expect(attempts).toBe(1);
+      expect(refusals()).toEqual([]);
+
+      return;
+    }
+
+    await finished(id, INSTRUCTIONS_UNAVAILABLE);
+    expect(requests).toHaveLength(1);
+
+    if (failure === "storage" || failure === "forbidden") {
+      expect(attempts).toBeGreaterThan(1);
+      expect(attempts).toBeLessThanOrEqual(3);
+
+      const reason = failure === "storage" ? "storage_transient_exhausted" : "storage_read_error";
+
+      expect(refusals()).toEqual([
+        [JSON.stringify({ event: "instruction_request_refused", reason })],
+      ]);
+    } else {
+      if (failure === "etag")
+        expect(get.mock.calls[0]).toEqual([
+          PREFLIGHT_HEAD,
+          { onlyIf: { etagDoesNotMatch: expect.any(String) } },
+        ]);
+      expect(attempts).toBe(1);
+    }
+  },
+);
+
+it.each(["exhaust", "abort"] as const)(
+  "backs off before retrying R2 reads and bounds the request preflight (%s)",
+  async (outcome) => {
+    const id = await claudeSession();
+    const { get } = await instructionBucket(id);
+
+    await runInDurableObject(await agentFor(env, id), async (agent) => {
+      const local = await agent["conversationOf"](id);
+
+      if (local === undefined) throw new Error("Missing session conversation");
+      const controller = new AbortController();
+      const cancelled = new Error("Fixture request was aborted");
+      const attempts: number[] = [];
+
+      get.mockImplementation(async () => {
+        attempts.push(Date.now());
+        throw instructionGetError();
+      });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+
+      try {
+        const began = Date.now();
+        const settled = vi.fn();
+
+        const preflight = agent["prepareInstructionRequest"](
+          local,
+          [],
+          { allowed: true, reason: "owner fixture" },
+          withAbortSignal(controller.signal, BACKGROUND_CONTEXT),
+          () => {},
+        ).then(settled, settled);
+
+        await vi.advanceTimersByTimeAsync(0);
+        expect.soft(attempts).toHaveLength(1);
+
+        if (outcome === "abort") controller.abort(cancelled);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(settled).toHaveBeenCalledOnce();
+        await preflight;
+
+        if (outcome === "abort") {
+          expect(attempts).toHaveLength(1);
+          expect(settled).toHaveBeenCalledWith(cancelled);
+        } else {
+          expect(attempts.length).toBeGreaterThan(1);
+          expect(attempts.length).toBeLessThanOrEqual(3);
+
+          for (const [index, at] of attempts.slice(1).entries()) {
+            expect(at).toBeGreaterThan(attempts[index] ?? began);
+            expect(at - began).toBeLessThan(10_000);
+          }
+
+          expect(settled).toHaveBeenCalledWith(
+            expect.objectContaining({ message: INSTRUCTIONS_UNAVAILABLE }),
+          );
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  },
+);
+
 it.each([false, true])(
-  "fails closed when R2 is unavailable without advancing the epoch (own object=%s)",
+  "fails closed without repeating an unclassified head failure or advancing the epoch (own object=%s)",
   async (remote) => {
     if (remote)
       await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
@@ -895,10 +1177,7 @@ it.each([false, true])(
     const original = await instructionStatus(id);
     const stub = await agentFor(env, id);
 
-    const fail = vi
-      .spyOn(instructions, "readHeads")
-      .mockResolvedValueOnce({ kind: "unavailable" })
-      .mockResolvedValueOnce({ kind: "unavailable" });
+    const fail = vi.spyOn(instructions, "readHeads").mockResolvedValueOnce({ kind: "unavailable" });
 
     const refusals = captureInstructionRefusals();
     await prompt(id, "Fail closed");
@@ -907,7 +1186,7 @@ it.each([false, true])(
       .toContain("instruction files are unavailable");
     expect(await instructionStatus(id)).toEqual(original);
     expect(requests).toHaveLength(1);
-    expect(fail).toHaveBeenCalledTimes(2);
+    expect(fail).toHaveBeenCalledOnce();
     expect(refusals()).toEqual([
       ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
     ]);
@@ -1571,11 +1850,14 @@ it.each([true, false])(
       .spyOn(Agent.prototype, "instructionProvenance")
       .mockRejectedValueOnce(new Error("Transient provenance RPC failure"));
 
-    const heads = vi
-      .spyOn(instructions, "readHeads")
-      .mockResolvedValueOnce({ kind: "unavailable" });
+    const { get, original } = await instructionBucket(id);
+    let attempts = 0;
 
-    if (!recover) heads.mockResolvedValueOnce({ kind: "unavailable" });
+    get.mockImplementation(async (key, options) => {
+      if (key === PREFLIGHT_HEAD && (++attempts === 1 || !recover)) throw instructionGetError();
+
+      return original(key, options);
+    });
     const refusals = captureInstructionRefusals();
     await prompt(id, "Exercise both retry paths");
 
@@ -1588,12 +1870,13 @@ it.each([true, false])(
       await refusedGeneration(await agentFor(env, id), id);
       expect(requests).toHaveLength(0);
       expect(refusals()).toEqual([
-        ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
+        ['{"event":"instruction_request_refused","reason":"storage_transient_exhausted"}'],
       ]);
     }
 
     expect(provenance.mock.calls).toEqual([[id], [id]]);
-    expect(heads).toHaveBeenCalledTimes(2);
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(attempts).toBeLessThanOrEqual(3);
   },
 );
 
@@ -1763,7 +2046,7 @@ it("counts a compaction decline without counting the degraded effective context"
     await agent["harness"].waitForTask(task, BACKGROUND_CONTEXT);
   });
   expect(requests).toHaveLength(2);
-  expect(heads).toHaveBeenCalledTimes(2);
+  expect(heads).toHaveBeenCalledOnce();
   expect(refusals()).toEqual([
     ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
   ]);
@@ -1809,8 +2092,8 @@ it.each([
       reads++;
 
       if (
-        (point === "decline" && (!recovers || reads <= 2)) ||
-        (point === "summary pre" && reads > 1 && (!recovers || reads <= 3)) ||
+        (point === "decline" && (!recovers || reads === 1)) ||
+        (point === "summary pre" && reads > 1 && (!recovers || reads === 2)) ||
         (point === "summary post" && requests.length >= 3)
       )
         return Promise.resolve({ kind: "unavailable" });
@@ -1932,10 +2215,7 @@ it.each([
 
     const heads = vi.spyOn(instructions, "readHeads");
 
-    const failHeads = () =>
-      heads
-        .mockResolvedValueOnce({ kind: "unavailable" })
-        .mockResolvedValueOnce({ kind: "unavailable" });
+    const failHeads = () => heads.mockResolvedValueOnce({ kind: "unavailable" });
 
     const complete = async () => {
       if (point === "post") failHeads();
@@ -1972,7 +2252,7 @@ it.each([
     expect(summary).toHaveBeenCalledTimes(point === "post" && purpose === "summary" ? 1 : 0);
     expect(poll).toHaveBeenCalledTimes(point === "post" && purpose === "deferred" ? 1 : 0);
     expect(cancel).toHaveBeenCalledTimes(point === "pre" && purpose === "deferred" ? 1 : 0);
-    expect(heads).toHaveBeenCalledTimes(point === "pre" ? 2 : 3);
+    expect(heads).toHaveBeenCalledTimes(point === "pre" ? 1 : 2);
     expect(await agent["checkInstructionEpoch"]("missing-context", purpose)).toBe(
       "The model request has no instruction context.",
     );
@@ -2007,10 +2287,7 @@ it.each(["pre", "post"] as const)("logs the committed deferred %s-fence refusal"
 
   const heads = vi.spyOn(instructions, "readHeads");
 
-  const failHeads = () =>
-    heads
-      .mockResolvedValueOnce({ kind: "unavailable" })
-      .mockResolvedValueOnce({ kind: "unavailable" });
+  const failHeads = () => heads.mockResolvedValueOnce({ kind: "unavailable" });
 
   const refusals = captureInstructionRefusals();
   const calls = { stream: 0, fetch: 0, cancel: 0 };

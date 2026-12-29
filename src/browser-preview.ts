@@ -552,24 +552,47 @@ export async function capturePreview(
   input: ScreenshotRequest,
   networkHosts: string[] = [],
   sockets?: PreviewSockets,
+  signal?: AbortSignal,
 ) {
   const allowedDomains = [...networkHosts];
 
   if (sockets?.hostname && !allowedDomains.includes(sockets.hostname))
     allowedDomains.push(sockets.hostname);
 
-  const session = await env.BROWSER.acquire({
-    keepAlive: 60_000,
-    outboundByHost: { [hostname]: outbound },
-    guardrails: { allowedDomains },
-  });
+  let sessionId: string;
+  let target: BrowserRunDevToolsTarget;
+
+  for (let attempt = 0; ; attempt++) {
+    ({ sessionId } = await env.BROWSER.acquire({
+      keepAlive: 60_000,
+      outboundByHost: { [hostname]: outbound },
+      guardrails: { allowedDomains },
+    }));
+
+    try {
+      if (attempt > 0) signal?.throwIfAborted();
+      target = await env.BROWSER.devtools.newTarget(sessionId, "about:blank");
+      break;
+    } catch (error) {
+      try {
+        await env.BROWSER.closeSession(sessionId);
+      } catch {}
+
+      if (
+        attempt > 0 ||
+        !(error instanceof Error) ||
+        !/^Failed to create new tab: 410(?:\s|$)/.test(error.message)
+      )
+        throw error;
+      signal?.throwIfAborted();
+    }
+  }
 
   let socket: WebSocket | undefined;
   let routed: Awaited<ReturnType<typeof routeSockets>> | undefined;
 
   try {
-    const target = await env.BROWSER.devtools.newTarget(session.sessionId, "about:blank");
-    const connection = await env.BROWSER.connectSession(session.sessionId, { targetId: target.id });
+    const connection = await env.BROWSER.connectSession(sessionId, { targetId: target.id });
 
     const response = await connection.webSocket.fetch("https://browser-binding.invalid", {
       headers: { Upgrade: "websocket" },
@@ -654,7 +677,7 @@ export async function capturePreview(
     try {
       socket?.close();
     } finally {
-      await env.BROWSER.closeSession(session.sessionId);
+      await env.BROWSER.closeSession(sessionId);
     }
   }
 }

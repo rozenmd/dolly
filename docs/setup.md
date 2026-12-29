@@ -173,6 +173,15 @@ To use a different model provider, see [Use Claude instead of ChatGPT](#use-clau
 
 **Check:** go back to the main page. The checklist is gone, and you see **New session**. Decide whether to [enable session objects](#session-objects) before starting real work. Then choose **New session**, pick a repository and send a prompt.
 
+## Read or test another commit in an existing checkout
+
+With `workspace checkout` or `workspace attach`, omit `ref` or pass an exact match for the configured base ref or working branch to reuse an existing checkout. Reuse does not switch, resolve or verify HEAD or refresh a remote branch; run `git rev-parse HEAD` to see the current commit.
+
+1. In the main checkout, run `git fetch origin <full sha>` or `git fetch origin refs/pull/<N>/head`. After a successful fetch, capture and verify the commit with `sha=$(git rev-parse 'FETCH_HEAD^{commit}')`. Compare it with the expected SHA if you have one. A PR ref can move, so use this pinned SHA for subsequent commands. For read-only inspection, use `git show "$sha:<path>"`; no worktree is needed. A PR-style diff (`git diff <base sha>..."$sha"`) needs the base commit and a merge base: fetch the base too and deepen a shallow checkout if needed. `git diff <base sha> "$sha"` compares the two tips, not the PR diff.
+2. To test trusted code, choose a fresh sibling path outside the checkout, such as `path=$(mktemp -d /workspace/pr-check.XXXXXX)`, and run `git worktree add --detach "$path" "$sha"`. A worktree in the same container is not isolation for untrusted code.
+3. From the worktree root, do a fresh frozen install with the repository's package manager (for example, `pnpm install --frozen-lockfile` for this repository), then run the tests there. `workspace wait_for_dependencies` does not provision the worktree. Never symlink or copy `node_modules` from the main checkout.
+4. Back in the main checkout, run `git worktree remove "$path"`. If Git refuses because the test left files or changes behind, inspect them and clean up what the test created before retrying.
+
 ## Optional setup
 
 ### Allow workflow pushes for selected repositories

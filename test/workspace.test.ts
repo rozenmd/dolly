@@ -98,7 +98,7 @@ it("keeps the primary repo anchored while attaching and switching isolated check
   expect(state.attached).toHaveLength(1);
   expect(() =>
     selectRepository(state, { action: "checkout", repository: "org/secondary", ref: "main" }, "42"),
-  ).toThrow("preserve its changes");
+  ).toThrow('Configured base ref: "develop"');
 
   const restored: WorkspaceState = JSON.parse(JSON.stringify(state));
   expect(activeWorkspace(restored, "42")).toEqual(secondary);

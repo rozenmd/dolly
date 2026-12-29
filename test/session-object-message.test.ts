@@ -2,7 +2,8 @@ import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import * as Schema from "effect/Schema";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
@@ -16,6 +17,11 @@ import { AutomationRunDoc } from "../src/automations";
 import { ConversationWorkspace } from "../src/workspace";
 import { Coordination } from "../src/coordination";
 import { Agent } from "../src/agent";
+import { Children } from "../src/coordination";
+import { InstructionContext } from "../src/instruction-context";
+import { RecentTaskDeliveries } from "../src/task-state";
+import { waitForTurnToSettle } from "./wait-for-turn";
+import { STORAGE_RESET, withDeliveryClock } from "./delivery-clock";
 
 const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -118,13 +124,38 @@ async function workerInObject(parentPublicId: string, mode: "ask" | "code" = "co
   return spawned.id;
 }
 
-function send(publicId: string, input: { id: string; message: string; deliveryId: string }) {
-  return runInDurableObject(object(publicId), (agent) => {
+function send(
+  publicId: string,
+  input: { id: string; message: string; deliveryId: string },
+  shouldAbort?: () => boolean,
+) {
+  return runInDurableObject(object(publicId), async (agent) => {
     const adopted = agent["adopted"];
 
     if (adopted === undefined) throw new Error(`${publicId} adopted no conversation`);
 
-    return Effect.runPromise(agent["coordination"].send(adopted.conversation, input));
+    const abort = new AbortController();
+
+    const context = shouldAbort
+      ? withAbortSignal(abort.signal, BACKGROUND_CONTEXT)
+      : BACKGROUND_CONTEXT;
+
+    const interval =
+      shouldAbort &&
+      setInterval(() => {
+        if (shouldAbort()) abort.abort();
+      }, 5);
+
+    try {
+      return await Effect.runPromise(
+        agent["coordination"].send(adopted.conversation, input, context),
+        {
+          signal: context.abortSignal,
+        },
+      );
+    } finally {
+      if (interval !== undefined) clearInterval(interval);
+    }
   });
 }
 
@@ -695,3 +726,644 @@ it("accepts a target object's answer with no status, and uses one when it is the
 
   expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
 }, 60_000);
+
+function recordHandling(message: string, keepBusy = false) {
+  const handled = vi.fn();
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+
+  if (!keepBusy) finish.resolve();
+
+  mockFetch(async (_, init) => {
+    if (Schema.is(Schema.String)(init?.body) && init.body.includes(message)) {
+      handled();
+      started.resolve();
+      await finish.promise;
+    }
+
+    return answer("Handled the delivery");
+  });
+
+  return { handled, started: started.promise, finish: finish.resolve };
+}
+
+it.each(["before", "after"])(
+  "retries a remote delivery reset %s commit with the same request id and handles one turn",
+  async (fault) => {
+    const sender = await webSessionInObject();
+    const target = await webSessionInObject();
+    const message = "Handle this remote delivery once";
+    const deliveryId = "remote-retry";
+    const { handled, started, finish } = recordHandling(message, true);
+    const realDeliver = Agent.prototype.deliver;
+    const attempts: { id: string; at: number }[] = [];
+
+    const delivery = vi.spyOn(Agent.prototype, "deliver").mockImplementation(async function (
+      this: Agent,
+      input,
+    ) {
+      attempts.push({ id: input.requestId, at: Date.now() });
+
+      if (attempts.length !== 1) return realDeliver.call(this, input);
+
+      if (fault === "after") {
+        expect(await realDeliver.call(this, input)).toMatchObject({ ok: true, status: "started" });
+        await started;
+      }
+
+      throw new Error(STORAGE_RESET);
+    });
+
+    const receipt = await withDeliveryClock(() =>
+      send(sender, { id: target, message, deliveryId }),
+    ).finally(finish);
+
+    expect(receipt).toEqual({
+      ok: true,
+      deliveryId,
+      status: "started",
+      message: "It was idle, so the message started a new turn.",
+    });
+    expect(delivery).toHaveBeenCalledTimes(2);
+    expect(attempts.map(({ id }) => id)).toEqual(Array(2).fill(attempts[0]?.id));
+    expect(attempts[0]?.id).toContain(deliveryId);
+    expect(attempts[1]?.at).toBeGreaterThan(attempts[0]?.at ?? 0);
+    await expect
+      .poll(() => transcriptOf(sessionObjectNameOf(target), target))
+      .toContain("Handled the delivery");
+    expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(1);
+    expect(handled).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("retries a lost deliverFrom reply for a legacy owner-hosted receiver without a second turn", async () => {
+  const sender = await webSessionInObject();
+  const target = await webSessionInOwner();
+  const message = "Handle this legacy delivery once";
+  const deliveryId = "legacy-retry";
+  const { handled, started, finish } = recordHandling(message, true);
+  const realDeliver = Agent.prototype.deliverFrom;
+
+  const delivery = vi.spyOn(Agent.prototype, "deliverFrom").mockImplementationOnce(async function (
+    this: Agent,
+    ...args
+  ) {
+    expect(await realDeliver.apply(this, args)).toEqual({ ok: true, status: "started" });
+    await started;
+
+    throw new Error(STORAGE_RESET);
+  });
+
+  const receipt = await withDeliveryClock(() =>
+    send(sender, { id: target.publicId, message, deliveryId }),
+  ).finally(finish);
+
+  expect(receipt).toEqual({
+    ok: true,
+    deliveryId,
+    status: "started",
+    message: "It was idle, so the message started a new turn.",
+  });
+  expect(delivery).toHaveBeenCalledTimes(2);
+  expect(delivery.mock.calls[1]?.[2].requestId).toBe(delivery.mock.calls[0]?.[2].requestId);
+  const legacyId = String(target.conversation);
+
+  await expect.poll(() => transcriptOf("owner", legacyId)).toContain("Handled the delivery");
+  expect(await occurrences("owner", legacyId, message)).toBe(1);
+  expect(handled).toHaveBeenCalledTimes(1);
+});
+
+it("does not retry receiver refusals, cancellations or a missing target on the deliverFrom path", async () => {
+  const sender = await webSessionInObject();
+  const target = await webSessionInObject();
+  const deliverFrom = vi.spyOn(Agent.prototype, "deliverFrom");
+
+  await runInDurableObject(owner(), (_, state) => state.storage.delete("credential:openai"));
+  const delivery = vi.spyOn(Agent.prototype, "deliver");
+  const message = "Refused once";
+
+  expect(await send(sender, { id: target, message, deliveryId: "refused" })).toEqual({
+    ok: false,
+    error: "Connect ChatGPT first",
+  });
+  expect(delivery).toHaveBeenCalledTimes(1);
+  expect(deliverFrom).toHaveBeenCalledTimes(1);
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+
+  const missing = mintObjectSessionId();
+
+  expect(await send(sender, { id: missing, message, deliveryId: "missing" })).toEqual({
+    ok: false,
+    error: `No task/session with id \`${missing}\`.`,
+  });
+  expect(delivery).toHaveBeenCalledTimes(1);
+  expect(deliverFrom).toHaveBeenCalledTimes(2);
+
+  const cancelled = { ok: false, error: "Delivery cancelled" };
+
+  delivery.mockResolvedValueOnce(cancelled);
+  expect(await send(sender, { id: target, message, deliveryId: "cancelled" })).toEqual(cancelled);
+  expect(delivery).toHaveBeenCalledTimes(2);
+  expect(deliverFrom).toHaveBeenCalledTimes(3);
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+});
+
+async function childOfObject(parent: string) {
+  await owner().setSessionObjects(true);
+
+  const spawned = await object(parent).spawnChild(parent, {
+    content: "Finish a worker turn before reporting",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  const worker = spawned.id;
+
+  await waitForTurnToSettle(worker);
+  await waitForTurnToSettle(parent);
+
+  return worker;
+}
+
+async function homedReportPair() {
+  const parent = await webSessionInObject();
+  const worker = await childOfObject(parent);
+
+  return { parent, worker };
+}
+
+it("retries a storage reset at the homed worker-to-owner report RPC with the same delivery id", async () => {
+  const { parent, worker } = await homedReportPair();
+  const message = "Handle the report after the owner reset";
+  const deliveryId = "worker-owner-retry";
+  const { handled } = recordHandling(message);
+
+  const report = vi
+    .spyOn(Agent.prototype, "childReport")
+    .mockRejectedValueOnce(new Error(STORAGE_RESET));
+
+  const submit = vi.spyOn(Agent.prototype, "submitChildReport");
+
+  expect(await withDeliveryClock(() => send(worker, { id: parent, message, deliveryId }))).toEqual({
+    ok: true,
+    deliveryId,
+    status: "sent",
+    message: "Your report reached your parent session.",
+  });
+  expect(report.mock.calls.map(([input]) => input.requestId)).toEqual([deliveryId, deliveryId]);
+  expect(submit).toHaveBeenCalledTimes(1);
+  await expect
+    .poll(() => transcriptOf(sessionObjectNameOf(parent), parent))
+    .toContain("Handled the delivery");
+  expect(await occurrences(sessionObjectNameOf(parent), parent, message)).toBe(1);
+  expect(handled).toHaveBeenCalledTimes(1);
+});
+
+it("handles a committed homed report after the parent resets before arming its wake", async () => {
+  const { parent, worker } = await homedReportPair();
+  const message = "Handle the report whose wake was lost";
+  const deliveryId = "worker-parent-wake-retry";
+  const { handled } = recordHandling(message);
+  let handledBeforeReset: number | undefined;
+
+  await runInDurableObject(object(parent), (agent, state) => {
+    const arm = agent["arm"];
+
+    agent["arm"] = (wake) => {
+      if (handledBeforeReset === undefined && wake.active) {
+        handledBeforeReset = handled.mock.calls.length;
+        state.abort(STORAGE_RESET);
+      }
+
+      return arm.call(agent, wake);
+    };
+  });
+
+  let committedAtRetry = false;
+  const realSubmit = Agent.prototype.submitChildReport;
+
+  const submit = vi.spyOn(Agent.prototype, "submitChildReport").mockImplementation(async function (
+    this: Agent,
+    input,
+  ) {
+    if (handledBeforeReset !== undefined) {
+      const id = this["adopted"]?.conversation;
+
+      if (id === undefined) throw new Error("Missing parent conversation");
+      committedAtRetry = await this["harness"].commit(
+        async (tx) =>
+          (await tx.submissionByRequest(id, `session-message:worker:${worker}:${deliveryId}`)) !==
+          undefined,
+        BACKGROUND_CONTEXT,
+      );
+    }
+
+    return realSubmit.call(this, input);
+  });
+
+  const result = await withDeliveryClock(() => send(worker, { id: parent, message, deliveryId }));
+
+  expect(handledBeforeReset).toBe(0);
+  expect(committedAtRetry).toBe(true);
+  expect(result).toEqual({
+    ok: true,
+    deliveryId,
+    status: "sent",
+    message: "Your report reached your parent session.",
+  });
+  expect(submit.mock.calls.map(([input]) => input.requestId)).toEqual([deliveryId, deliveryId]);
+  await expect.poll(() => handled.mock.calls.length).toBe(1);
+  await expect
+    .poll(() => transcriptOf(sessionObjectNameOf(parent), parent))
+    .toContain("Handled the delivery");
+  expect(await occurrences(sessionObjectNameOf(parent), parent, message)).toBe(1);
+});
+
+it.each(["rejects", "hangs"])(
+  "delivers a homed worker report once without evidence when the child's status read %s",
+  async (problem) => {
+    const { parent, worker } = await homedReportPair();
+    const message = "Handle the report without evidence";
+    const deliveryId = "best-effort-evidence";
+    const { handled } = recordHandling(message);
+    const submit = vi.spyOn(Agent.prototype, "submitChildReport");
+
+    if (problem === "hangs") {
+      await runInDurableObject(object(worker), async (agent) => {
+        const id = agent["adopted"]?.conversation;
+
+        if (id === undefined) throw new Error("Missing worker conversation");
+
+        await agent["harness"].commit(async (tx) => {
+          for (let index = 0; index < 64; index++) {
+            await tx.appendEntry(id, {
+              kind: "pi.tool-result",
+              model: [
+                {
+                  role: "toolResult",
+                  toolCallId: `fixture-${index}`,
+                  toolName: "shell",
+                  content: [{ type: "text", text: "large tool output ".repeat(1600) }],
+                  isError: false,
+                  timestamp: Date.now(),
+                },
+              ],
+            });
+          }
+        }, BACKGROUND_CONTEXT);
+      });
+    }
+
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const original = Agent.prototype.status;
+    const evidenceRead = vi.fn();
+
+    const statusFailure = vi.spyOn(Agent.prototype, "status").mockImplementation(async function (
+      this: Agent,
+      ...args
+    ) {
+      if (this["adopted"]?.publicId !== worker || args[0] !== 0) return original.apply(this, args);
+
+      evidenceRead();
+
+      if (problem === "hangs") await held;
+
+      throw new Error("Evidence read rejected");
+    });
+
+    try {
+      expect(
+        await withDeliveryClock(() => send(worker, { id: parent, message, deliveryId })),
+      ).toMatchObject({
+        ok: true,
+        deliveryId,
+        status: "sent",
+      });
+      expect(evidenceRead).toHaveBeenCalledTimes(1);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(submit.mock.calls[0]?.[0].evidence ?? "").toBe("");
+      await expect
+        .poll(() => transcriptOf(sessionObjectNameOf(parent), parent))
+        .toContain("Handled the delivery");
+      expect(await occurrences(sessionObjectNameOf(parent), parent, message)).toBe(1);
+      expect(handled).toHaveBeenCalledTimes(1);
+    } finally {
+      statusFailure.mockRestore();
+      release();
+    }
+  },
+);
+
+it("keeps a report to a finished task late and does not rewrite timestamps on a duplicate", async () => {
+  const { parent, worker } = await homedReportPair();
+  const parentId = await adoptedConversation(parent);
+  const message = "This belongs only to the finished task";
+  const deliveryId = "late-report-retry";
+  const { handled } = recordHandling(message);
+
+  await runInDurableObject(object(parent), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      (await tx.doc(InstructionContext, parentId)).taskId = "replacement-task";
+    }, BACKGROUND_CONTEXT),
+  );
+
+  const state = () =>
+    runInDurableObject(object(parent), async (agent) => ({
+      late: (await agent["harness"].snapshot(RecentTaskDeliveries, parentId, BACKGROUND_CONTEXT))
+        ?.late,
+      reportedAt: Object.values(
+        (await agent["harness"].snapshot(Children, parentId, BACKGROUND_CONTEXT))?.children ?? {},
+      ).find((child) => child.id === worker)?.lastReportAt,
+    }));
+
+  const first = await send(worker, { id: parent, message, deliveryId });
+
+  expect(first).toMatchObject({ ok: true, deliveryId });
+  const before = await state();
+
+  expect(before.late).toEqual([
+    expect.objectContaining({ sourceId: worker, status: "late", at: expect.any(Number) }),
+  ]);
+  expect(before.reportedAt).toEqual(expect.any(Number));
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 1_000);
+
+  try {
+    expect(await send(worker, { id: parent, message, deliveryId })).toEqual(first);
+    expect(await state()).toEqual(before);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  expect(await occurrences(sessionObjectNameOf(parent), parent, message)).toBe(0);
+  expect(handled).not.toHaveBeenCalled();
+});
+
+it.each(["childReport", "deliverFrom", "remoteChildDeliver"] as const)(
+  "caps %s at three receiver calls even when both the relay reply and the receiver reset",
+  async (route) => {
+    const parent = await webSessionInObject();
+
+    const worker =
+      route === "deliverFrom" ? await webSessionInObject() : await childOfObject(parent);
+
+    const deliveryId = "stacked-storage-resets";
+    const message = "One logical delivery across both hops";
+    const receiverIds: string[] = [];
+    const forwardsPerInvocation: number[] = [];
+    let invocations = 0;
+
+    const relay = async <T>(next: () => Promise<T>) => {
+      const invocation = ++invocations;
+      const before = receiverIds.length;
+
+      try {
+        const result = await next();
+
+        if (invocation === 1) throw new Error(STORAGE_RESET);
+
+        return result;
+      } finally {
+        forwardsPerInvocation.push(receiverIds.length - before);
+      }
+    };
+
+    const receive = <T>(id: string, next: () => Promise<T>) => {
+      receiverIds.push(id);
+
+      if (receiverIds.length > 1) throw new Error(STORAGE_RESET);
+
+      return next();
+    };
+
+    if (route === "childReport") {
+      const childReport = Agent.prototype.childReport;
+      const submit = Agent.prototype.submitChildReport;
+
+      vi.spyOn(Agent.prototype, "childReport").mockImplementation(function (this: Agent, input) {
+        return relay(() => childReport.call(this, input));
+      });
+      vi.spyOn(Agent.prototype, "submitChildReport").mockImplementation(async function (
+        this: Agent,
+        input,
+      ) {
+        return receive(input.requestId, () => submit.call(this, input));
+      });
+    } else {
+      const deliver = Agent.prototype.deliver;
+
+      vi.spyOn(Agent.prototype, "deliver").mockImplementation(async function (this: Agent, input) {
+        return receive(input.requestId, () => deliver.call(this, input));
+      });
+
+      if (route === "deliverFrom") {
+        const deliverFrom = Agent.prototype.deliverFrom;
+
+        vi.spyOn(Agent.prototype, "deliverFrom").mockImplementation(function (
+          this: Agent,
+          ...args
+        ) {
+          return relay(() => deliverFrom.apply(this, args));
+        });
+      } else {
+        const remoteDeliver = Agent.prototype.remoteChildDeliver;
+
+        vi.spyOn(Agent.prototype, "remoteChildDeliver").mockImplementation(function (
+          this: Agent,
+          ...args
+        ) {
+          return relay(() => remoteDeliver.apply(this, args));
+        });
+      }
+    }
+
+    const [from, to] = route === "remoteChildDeliver" ? [parent, worker] : [worker, parent];
+    const result = await withDeliveryClock(() => send(from, { id: to, message, deliveryId }));
+
+    expect(receiverIds, "only three receiver calls across all invocations").toHaveLength(3);
+    expect(forwardsPerInvocation, "each owner relay invocation forwards exactly once").toEqual([
+      1, 1, 1,
+    ]);
+    expect(new Set(receiverIds).size).toBe(1);
+    expect(receiverIds[0]).toContain(deliveryId);
+    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/delivery.*unknown/i) });
+    expect(await occurrences(sessionObjectNameOf(to), to, message)).toBe(1);
+  },
+);
+
+it("retries a cause-wrapped storage reset instead of treating the recipient as missing", async () => {
+  const sender = await webSessionInObject();
+  const target = await webSessionInObject();
+  const message = "Deliver through a wrapped receiver error";
+  const deliveryId = "wrapped-reset";
+
+  const delivery = vi
+    .spyOn(Agent.prototype, "deliver")
+    .mockRejectedValueOnce(
+      new Error("The session delivery transaction failed", { cause: new Error(STORAGE_RESET) }),
+    );
+
+  expect(
+    await withDeliveryClock(() => send(sender, { id: target, message, deliveryId })),
+  ).toMatchObject({
+    ok: true,
+    status: "started",
+    deliveryId,
+  });
+  expect(delivery).toHaveBeenCalledTimes(2);
+  expect(delivery.mock.calls[1]?.[0].requestId).toBe(delivery.mock.calls[0]?.[0].requestId);
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(1);
+});
+
+it.each(["abort", "budget"])(
+  "makes no new receiver call when the sender reaches its %s during retry backoff",
+  async (stop) => {
+    const sender = await webSessionInObject();
+    const target = await webSessionInObject();
+    const message = "Do not retry this delivery after stopping";
+    const deliveryId = "stopped-relay";
+    const realSetTimeout = globalThis.setTimeout;
+    const now = Date.now.bind(Date);
+    let replyLost = false;
+    let backingOff = false;
+    let advanced = false;
+
+    const deliverFrom = Agent.prototype.deliverFrom;
+
+    const relay = vi.spyOn(Agent.prototype, "deliverFrom").mockImplementationOnce(async function (
+      this: Agent,
+      ...args
+    ) {
+      expect(await deliverFrom.apply(this, args)).toMatchObject({ ok: true });
+      replyLost = true;
+
+      throw new Error(STORAGE_RESET);
+    });
+
+    const delivery = vi.spyOn(Agent.prototype, "deliver").mockResolvedValue({ ok: true });
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + (advanced ? 60_000 : 0));
+
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((fn, delay, ...args) => {
+      if (!replyLost || backingOff || delay === undefined || delay <= 0 || delay >= 250)
+        return realSetTimeout(fn, delay, ...args);
+
+      backingOff = true;
+      advanced = stop === "budget";
+
+      return realSetTimeout(fn, 100, ...args);
+    });
+
+    try {
+      const outcome = await send(
+        sender,
+        { id: target, message, deliveryId },
+        stop === "abort" ? () => backingOff : undefined,
+      ).then(
+        (result) => ({ result }),
+        () => ({ aborted: true }),
+      );
+
+      expect(backingOff).toBe(true);
+
+      if (stop === "abort") expect(outcome).toEqual({ aborted: true });
+      else
+        expect(outcome).toMatchObject({
+          result: { ok: false, error: expect.stringMatching(/delivery.*unknown/i) },
+        });
+
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 250));
+      expect(relay).toHaveBeenCalledTimes(1);
+      expect(delivery).toHaveBeenCalledTimes(1);
+      expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+    } finally {
+      timer.mockRestore();
+      clock.mockRestore();
+    }
+  },
+);
+
+it("handles a committed worker report when its owner-hosted parent resets before arming the wake", async () => {
+  const parent = await webSessionInOwner();
+  const worker = await workerInObject(parent.publicId);
+
+  await waitForTurnToSettle(worker);
+  await waitForTurnToSettle(parent.publicId);
+
+  const parentAddress = await runInDurableObject(
+    object(worker),
+    (agent) => agent["adopted"]?.parentPublicId,
+  );
+
+  if (parentAddress === undefined) throw new Error("Missing worker parent address");
+
+  const message = "Handle the report after the shared owner resets";
+  const deliveryId = "owner-parent-wake-retry";
+  const { handled } = recordHandling(message);
+  let handledBeforeReset: number | undefined;
+
+  await runInDurableObject(owner(), (agent, state) => {
+    const writeChildReport = agent["writeChildReport"].bind(agent);
+
+    agent["writeChildReport"] = (conversation, input) => {
+      if (input.requestId !== deliveryId) return writeChildReport(conversation, input);
+
+      const commit = conversation.commit.bind(conversation);
+      const arm = agent["arm"];
+
+      agent["arm"] = () => Effect.void;
+      conversation.commit = (change, context, options) =>
+        commit(change, context, options).then((result) => {
+          handledBeforeReset = handled.mock.calls.length;
+          state.abort(STORAGE_RESET);
+
+          return result;
+        });
+
+      return writeChildReport(conversation, input).finally(() => {
+        conversation.commit = commit;
+        agent["arm"] = arm;
+      });
+    };
+  });
+
+  let committedAtRetry = false;
+  const childReport = Agent.prototype.childReport;
+
+  const report = vi.spyOn(Agent.prototype, "childReport").mockImplementation(async function (
+    this: Agent,
+    input,
+  ) {
+    if (handledBeforeReset !== undefined)
+      committedAtRetry = await this["harness"].commit(
+        async (tx) =>
+          (await tx.submissionByRequest(
+            parent.conversation,
+            `session-message:worker:${worker}:${deliveryId}`,
+          )) !== undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+    return childReport.call(this, input);
+  });
+
+  const result = await withDeliveryClock(() =>
+    send(worker, { id: parentAddress, message, deliveryId }),
+  );
+
+  expect(handledBeforeReset).toBe(0);
+  expect(committedAtRetry).toBe(true);
+  expect(result).toEqual({
+    ok: true,
+    deliveryId,
+    status: "sent",
+    message: "Your report reached your parent session.",
+  });
+  expect(report.mock.calls.map(([input]) => input.requestId)).toEqual([deliveryId, deliveryId]);
+  await expect
+    .poll(() => transcriptOf("owner", String(parent.conversation)))
+    .toContain("Handled the delivery");
+  expect(await occurrences("owner", String(parent.conversation), message)).toBe(1);
+  expect(handled).toHaveBeenCalledTimes(1);
+});

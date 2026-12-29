@@ -214,6 +214,7 @@ export interface RemoteSessions {
 
       automated?: true;
     },
+    signal?: AbortSignal,
   ): Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;
 
   status(

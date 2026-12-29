@@ -276,6 +276,12 @@ export const GitHubResult = Schema.Union([
     nextOffset: Schema.optional(Schema.Number),
     note: Schema.optional(Schema.String),
   }),
+  Schema.Struct({
+    kind: Schema.Literal("symlink"),
+    path: Schema.String,
+    target: Schema.String,
+    truncated: Schema.optional(Schema.Boolean),
+  }),
   Schema.Struct({ kind: Schema.Literal("branch"), name: Schema.String, sha: Sha }),
   Schema.Struct({ kind: Schema.Literal("commit"), sha: Sha }),
   Schema.Struct({
