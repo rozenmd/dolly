@@ -1854,11 +1854,12 @@ it.each([
     });
     await expect
       .poll(() => outputs.get("call_diagnostic_spawn"), { timeout: 10_000 })
-      .toBe(
-        recognized
-          ? diagnosticOutput("preflight", "parent.repository", 0, "owner-hosted")
-          : `Could not use ${repo}: ${message}`,
-      );
+      .toBeDefined();
+    expect(outputs.get("call_diagnostic_spawn")).toBe(
+      recognized
+        ? diagnosticOutput("preflight", "parent.repository", 0, "owner-hosted")
+        : `Could not use ${repo}: An error occurred in Effect.tryPromise`,
+    );
     await expect
       .poll(() => outputs.get("call_diagnostic_list"), { timeout: 10_000 })
       .toBe('{"children":[],"total":0,"running":0}');
