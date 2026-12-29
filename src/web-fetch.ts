@@ -262,35 +262,58 @@ export async function fetchChecked(
 export async function readCapped(
   response: Response,
   maxBytes: number = MAX_DOWNLOAD_BYTES,
+  inspect?: { length: number; check: (prefix: Uint8Array) => void },
 ): Promise<Uint8Array> {
   const declared = Number(response.headers.get("content-length"));
 
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel();
-    throw new WebFetchError(
-      `The response is ${Math.round(declared / 1024 / 1024)} MB, over the ${maxBytes / 1024 / 1024} MB limit`,
-    );
-  }
+  const checkLength = () => {
+    if (Number.isFinite(declared) && declared > maxBytes)
+      throw new WebFetchError(
+        `The response is ${Math.round(declared / 1024 / 1024)} MB, over the ${maxBytes / 1024 / 1024} MB limit`,
+      );
+  };
 
-  if (!response.body) return new Uint8Array();
-  const reader = response.body.getReader();
+  const reader = response.body?.getReader();
   const chunks: Uint8Array[] = [];
+  const prefix = inspect ? new Uint8Array(inspect.length) : undefined;
+  let inspected = false;
   let total = 0;
 
-  for (;;) {
-    const { done, value } = await reader.read();
+  try {
+    if (!inspect) checkLength();
 
-    if (done) break;
-    total += value.byteLength;
+    while (reader) {
+      const { done, value } = await reader.read();
 
-    if (total > maxBytes) {
-      await reader.cancel();
-      throw new WebFetchError(
-        `The response exceeded the ${maxBytes / 1024 / 1024} MB download limit`,
-      );
+      if (done) break;
+
+      if (inspect && prefix && !inspected) {
+        prefix.set(value.subarray(0, prefix.length - total), total);
+
+        if (total + value.byteLength >= prefix.length) {
+          inspect.check(prefix);
+          checkLength();
+          inspected = true;
+        }
+      }
+
+      total += value.byteLength;
+
+      if (total > maxBytes)
+        throw new WebFetchError(
+          `The response exceeded the ${maxBytes / 1024 / 1024} MB download limit`,
+        );
+
+      chunks.push(value);
     }
 
-    chunks.push(value);
+    if (inspect && !inspected) {
+      inspect.check(prefix?.subarray(0, total) ?? new Uint8Array());
+      checkLength();
+    }
+  } catch (error) {
+    await reader?.cancel();
+    throw error;
   }
 
   const bytes = new Uint8Array(total);
@@ -419,24 +442,35 @@ export class WebPages {
     const { response, finalUrl } = await fetchChecked(rawUrl, secrets);
     const contentType = response.headers.get("content-type") ?? "";
 
-    if (contentType && !TEXTUAL.test(contentType)) {
-      await response.body?.cancel();
+    const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
 
-      if (contentType.split(";")[0]?.trim().toLowerCase() === "application/pdf")
-        throw new WebFetchError(
-          `${finalUrl} returned a PDF. PDFs can't be read by web_fetch. Look for an HTML or text version of the document, or ask the owner to attach the PDF.`,
-        );
-
-      throw new WebFetchError(
-        `${finalUrl} returned ${response.status} ${contentType}, which is not text`,
+    const pdfError = () =>
+      new WebFetchError(
+        `${finalUrl} returned a PDF. PDFs can't be read by web_fetch. Look for an HTML or text version of the document, or ask the owner to attach the PDF.`,
       );
+
+    if (mediaType === "application/pdf") {
+      await response.body?.cancel();
+      throw pdfError();
     }
 
-    const decoded = decode(await readCapped(response), contentType);
+    const bytes = await readCapped(response, MAX_DOWNLOAD_BYTES, {
+      length: 5,
+      check(prefix) {
+        if (prefix.length === 5 && String.fromCharCode(...prefix) === "%PDF-") throw pdfError();
+
+        if (mediaType && !TEXTUAL.test(mediaType))
+          throw new WebFetchError(
+            `${finalUrl} returned ${response.status} ${contentType}, which is not text`,
+          );
+      },
+    });
+
+    const decoded = decode(bytes, contentType);
     let title: string | undefined;
     let body = decoded;
 
-    if (mode === "text" && /html/i.test(contentType)) {
+    if (mode === "text" && /html/i.test(mediaType)) {
       ({ title, text: body } = await htmlToText(decoded, finalUrl));
     }
 
@@ -489,7 +523,7 @@ export class WebPages {
 
     if (!row)
       throw new WebFetchError(
-        `No fetched page for handle ${handle} in this conversation: the page may have expired (kept for up to ${CACHE_DURATION}) or been evicted by newer fetches. Fetch the original URL again using the same mode.`,
+        `No cached page for this handle in this conversation (pages are kept for up to ${CACHE_DURATION}). Fetch the URL again with the same mode.`,
       );
     const { body } = row;
     const limit = clamp(options.limit, DEFAULT_READ_CHARS, 200, MAX_SLICE_CHARS);

@@ -13,6 +13,7 @@ import {
   GitHubAccounts,
   GitHubRequest,
   GitHubReply,
+  type GitHubResult,
   Repository,
   EnrolledRepository,
 } from "./github-contracts";
@@ -154,6 +155,8 @@ const FileResponse = Schema.Struct({
   size: Schema.Number,
 });
 
+const SYMLINK_TARGET_CHARS = 2048;
+
 const SymlinkResponse = Schema.Struct({
   type: Schema.Literal("symlink"),
   path: Schema.String,
@@ -194,7 +197,7 @@ function fileRead(
 
 const GITHUB_TOOL_REPLY_BYTES = 50 * 1024;
 
-function fitsFileReply(result: FileRead) {
+function fitsGitHubReply(result: typeof GitHubResult.Type) {
   return Buffer.byteLength(JSON.stringify({ ok: true, result })) <= GITHUB_TOOL_REPLY_BYTES;
 }
 
@@ -202,7 +205,7 @@ function largestFittingFileRead(low: number, high: number, build: (size: number)
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
 
-    if (fitsFileReply(build(mid))) low = mid;
+    if (fitsGitHubReply(build(mid))) low = mid;
     else high = mid - 1;
   }
 
@@ -212,18 +215,28 @@ function largestFittingFileRead(low: number, high: number, build: (size: number)
 function boundedFileRead(path: string, sha: string, window: FileWindow, totalLines?: number) {
   const full = fileRead(path, sha, window, totalLines);
 
-  if (fitsFileReply(full)) return full;
+  if (fitsGitHubReply(full)) return full;
+
+  if (!window.lineCut) {
+    const withoutNote = { ...full, note: undefined };
+
+    if (fitsGitHubReply(withoutNote)) return withoutNote;
+  }
+
   const lines = window.text.split(/(?<=\n)/);
 
-  const keepLines = (count: number) =>
-    fileRead(path, sha, {
+  const keepLines = (count: number) => {
+    const result = fileRead(path, sha, {
       ...window,
       text: lines.slice(0, count).join(""),
       endLine: window.startLine + count - 1,
       nextOffset: window.startLine + count,
     });
 
-  if (lines.length > 1 && fitsFileReply(keepLines(1)))
+    return fitsGitHubReply(result) ? result : { ...result, note: undefined };
+  };
+
+  if (lines.length > 1 && fitsGitHubReply(keepLines(1)))
     return largestFittingFileRead(1, lines.length - 1, keepLines);
 
   const chars = Array.from(lines[0] ?? "");
@@ -3248,7 +3261,18 @@ function makeGitHub(
       if (file?.type === "symlink") {
         const { path, target } = file;
 
-        return { ok: true, result: { kind: "symlink", path, target } };
+        const result = { kind: "symlink" as const, path, target };
+
+        if (target.length <= SYMLINK_TARGET_CHARS) return { ok: true, result };
+
+        return {
+          ok: true,
+          result: {
+            ...result,
+            target: target.slice(0, SYMLINK_TARGET_CHARS).toWellFormed(),
+            truncated: true,
+          },
+        };
       }
 
       if (file === undefined || (!file.content && file.size > 0)) {
@@ -3340,12 +3364,14 @@ function makeGitHub(
         paths: entries.slice(start, start + TREE_ENTRIES_PER_PAGE),
       };
 
+      const annotated = { kind: "files" as const, data: { ...data, symlink_indices } };
+
       return {
         ok: true,
-        result: {
-          kind: "files",
-          data: symlink_indices.length ? { ...data, symlink_indices } : data,
-        },
+        result:
+          symlink_indices.length && fitsGitHubReply(annotated)
+            ? annotated
+            : { kind: "files", data },
       };
     }
 

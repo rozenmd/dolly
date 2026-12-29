@@ -297,15 +297,15 @@ it("keeps pages per conversation until four hours after fetch, without extending
       truncated: false,
     });
 
-    expect(() => pages.read("c2", page.handle, {})).toThrow("No fetched page");
+    expect(() => pages.read("c2", page.handle, {})).toThrow("No cached page");
     now += 4 * 60 * 60 * 1000 - 1;
     expect(pages.read("c1", page.handle, { offset: 5000 }).text).toBe("TAIL");
     expect((await pages.fetch("c1", "https://example.com/notes.txt", {}, [])).cached).toBe(true);
 
     now++;
-    expect(() => pages.read("c1", page.handle, {})).toThrow("expired");
+    expect(() => pages.read("c1", page.handle, {})).toThrow("No cached page");
     now++;
-    expect(() => pages.read("c1", page.handle, {})).toThrow("expired");
+    expect(() => pages.read("c1", page.handle, {})).toThrow("No cached page");
   });
 });
 
@@ -330,7 +330,7 @@ it("caps the store at 64 pages across conversations and gives refetch guidance f
 
     for (const handle of [first.handle, "unknown"]) {
       expect(() => pages.read("first", handle, {})).toThrow(
-        `No fetched page for handle ${handle} in this conversation: the page may have expired (kept for up to 4 hours) or been evicted by newer fetches. Fetch the original URL again using the same mode.`,
+        "No cached page for this handle in this conversation (pages are kept for up to 4 hours). Fetch the URL again with the same mode.",
       );
     }
   });
@@ -371,20 +371,34 @@ it("refreshes an unexpired page explicitly while reusing its handle, URL and mod
   expect(fetch).toHaveBeenCalledTimes(3);
 });
 
-it("refuses PDF content types specifically in text and raw modes", async () => {
-  vi.spyOn(globalThis, "fetch").mockImplementation(
-    async () =>
-      new Response("%PDF-1.7", { headers: { "content-type": "Application/PDF; version=1.7" } }),
-  );
+it.each([
+  { contentType: 'Application/PDF; profile="x+json"', chunks: ["not a PDF signature"] },
+  { contentType: "application/octet-stream", chunks: ["%P", "DF-1.7"] },
+  { contentType: undefined, chunks: ["%PDF-1.7"] },
+  { contentType: "text/plain", chunks: ["%PDF-1.7"] },
+])(
+  "refuses a PDF declared or served as $contentType in text and raw modes",
+  async ({ contentType, chunks }) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+          controller.close();
+        },
+      });
 
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    const pages = new WebPages(state.storage.sql);
+      return new Response(body, contentType ? { headers: { "content-type": contentType } } : {});
+    });
 
-    for (const mode of ["text", "raw"] as const)
-      await expect(
-        pages.fetch("test", "https://example.com/document", { mode }, []),
-      ).rejects.toThrow(
-        "PDFs can't be read by web_fetch. Look for an HTML or text version of the document, or ask the owner to attach the PDF.",
-      );
-  });
-});
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      const pages = new WebPages(state.storage.sql);
+
+      for (const mode of ["text", "raw"] as const)
+        await expect(
+          pages.fetch("test", "https://example.com/document", { mode }, []),
+        ).rejects.toThrow(
+          "PDFs can't be read by web_fetch. Look for an HTML or text version of the document, or ask the owner to attach the PDF.",
+        );
+    });
+  },
+);

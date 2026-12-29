@@ -560,6 +560,38 @@ it.each([
   expect(JSON.parse(await read(2))).toMatchObject({ result: { content: "tail", lines: "2-2" } });
 });
 
+it("preserves a fitting line and nextOffset when only the optional note is too large", async () => {
+  const line = `${"x".repeat(51_020)}\n`;
+  const text = `${line}tail`;
+  const path = "fixture.txt";
+
+  mockFetch(async () =>
+    Response.json({
+      type: "file",
+      path,
+      sha,
+      encoding: "base64",
+      content: btoa(text),
+      size: text.length,
+    }),
+  );
+
+  const read = async (offset: number) =>
+    (
+      await execute({ action: "read_file", repository, path, ref: "main", offset, limit: 1 })
+    ).text();
+
+  const first = await read(1);
+  const page = JSON.parse(first);
+
+  expect(Buffer.byteLength(first)).toBeLessThanOrEqual(50 * 1024);
+  expect(page.result).toMatchObject({ content: line, lines: "1-1", nextOffset: 2 });
+  expect(page.result).not.toHaveProperty("note");
+  expect(page.result.content + JSON.parse(await read(page.result.nextOffset)).result.content).toBe(
+    text,
+  );
+});
+
 function streamed(text: string) {
   const bytes = new TextEncoder().encode(text);
   const served = { chunks: 0, total: Math.ceil(bytes.byteLength / 65_536) };
@@ -4618,52 +4650,79 @@ it("returns explicit GitHub symlink targets and keeps symlink paths in directory
   });
 });
 
-it("keeps a symlink-heavy directory page within the model tool cap without duplicating paths", async () => {
-  const directory = "d".repeat(126);
+it.each([
+  { directoryLength: 126, annotated: true },
+  { directoryLength: 243, annotated: false },
+])(
+  "keeps all directory paths and pagination under the tool cap (symlink indices returned: $annotated)",
+  async ({ directoryLength, annotated }) => {
+    const directory = "d".repeat(directoryLength);
 
-  const all = Array.from({ length: 400 }, (_, i) => ({
-    path: `${directory}/link${i}`,
-    type: i === 201 ? "file" : "symlink",
-  }));
+    const all = Array.from({ length: 401 }, (_, i) => ({
+      path: `${directory}/link${i}`,
+      type: i === 201 ? "file" : "symlink",
+    }));
 
-  const expectedPage = all.slice(200);
-  const home = await githubModelHome();
+    const expectedPage = all.slice(200, 400);
+    const home = await githubModelHome();
 
-  home.script(async (input) => {
-    const url = new URL(String(input));
+    home.script(async (input) => {
+      const url = new URL(String(input));
 
-    if (url.pathname === `/repos/${repository}/contents/${directory}`) return Response.json(all);
+      if (url.pathname === `/repos/${repository}/contents/${directory}`) return Response.json(all);
 
-    if (url.hostname !== "api.openai.com") throw new Error(`Unexpected request to ${url}`);
+      if (url.hostname !== "api.openai.com") throw new Error(`Unexpected request to ${url}`);
 
-    if (home.modelRequests.at(-1)?.outputs.length) return answer("Listed the directory");
+      if (home.modelRequests.at(-1)?.outputs.length) return answer("Listed the directory");
 
-    return toolCall("github", {
-      operation: { action: "list_files", repository, path: directory, ref: "main", page: 2 },
+      return toolCall("github", {
+        operation: { action: "list_files", repository, path: directory, ref: "main", page: 2 },
+      });
     });
-  });
 
-  await home.startWeb("List the second directory page", {
-    body: { model: "gpt-5.5" },
-    answer: "Listed the directory",
-  });
+    await home.startWeb("List the second directory page", {
+      body: { model: "gpt-5.5" },
+      answer: "Listed the directory",
+    });
 
-  const output = home.toolOutputs().at(-1) ?? "";
+    const output = home.toolOutputs().at(-1) ?? "";
 
-  expect(Buffer.byteLength(output)).toBeLessThanOrEqual(50 * 1024);
-  expect(JSON.parse(output)).toMatchObject({
-    ok: true,
-    result: {
-      kind: "files",
-      data: {
-        page: 2,
-        next_page: null,
-        paths: expectedPage.map((entry) => entry.path),
-        symlink_indices: expectedPage.flatMap((entry, index) =>
-          entry.type === "symlink" ? [index] : [],
-        ),
+    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(50 * 1024);
+    const reply = JSON.parse(output);
+
+    expect(reply).toMatchObject({
+      ok: true,
+      result: {
+        kind: "files",
+        data: {
+          page: 2,
+          next_page: 3,
+          paths: expectedPage.map((entry) => entry.path),
+        },
       },
-    },
+    });
+
+    if (annotated)
+      expect(reply.result.data.symlink_indices).toEqual(
+        expectedPage.flatMap((entry, index) => (entry.type === "symlink" ? [index] : [])),
+      );
+    else expect(reply.result.data).not.toHaveProperty("symlink_indices");
+  },
+);
+
+it("marks an oversized explicit symlink target as truncated", async () => {
+  const target = "x".repeat(52_000);
+
+  mockFetch(async () => Response.json({ type: "symlink", path: "link", target }));
+
+  const reply = await (
+    await execute({ action: "read_file", repository, path: "link", ref: "main" })
+  ).text();
+
+  expect(Buffer.byteLength(reply)).toBeLessThanOrEqual(50 * 1024);
+  expect(JSON.parse(reply)).toEqual({
+    ok: true,
+    result: { kind: "symlink", path: "link", target: target.slice(0, 2048), truncated: true },
   });
 });
 
