@@ -3074,95 +3074,106 @@ it.each([false, true])(
   45_000,
 );
 
-it("reports delivery as unknown after three storage resets and safely resends the same tool delivery id", async () => {
-  await env.AGENT.getByName("owner").setSessionObjects(true);
-  const message = "The committed delivery survives ambiguity";
-  const deliveryId = "manual-resend";
-  const sendCommand = "Send the retry fixture";
-  const handled = vi.fn();
-  const outputs: string[] = [];
-  const parent = await root();
+it.each([
+  { fault: "three storage resets", attempts: 3, refusal: false },
+  { fault: "a storage reset followed by a business refusal", attempts: 2, refusal: true },
+])(
+  "reports delivery as unknown after $fault and safely resends the same tool delivery id",
+  async ({ attempts, refusal }) => {
+    await env.AGENT.getByName("owner").setSessionObjects(true);
+    const message = "The committed delivery survives ambiguity";
+    const deliveryId = "manual-resend";
+    const sendCommand = "Send the retry fixture";
+    const handled = vi.fn();
+    const outputs: string[] = [];
+    const parent = await root();
 
-  mockFetch(async () => answer("Ready"));
-  const child = (await spawn(parent)).id;
+    mockFetch(async () => answer("Ready"));
+    const child = (await spawn(parent)).id;
 
-  await idle(parent, child);
-  mockFetch(async (_, init) => {
-    const request = await modelRequest(init);
+    await idle(parent, child);
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
 
-    if (request.last.includes(sendCommand)) {
-      if (request.recent.length === 0)
-        return toolCall("send_to_session", { id: child, message, delivery_id: deliveryId });
+      if (request.last.includes(sendCommand)) {
+        if (request.recent.length === 0)
+          return toolCall("send_to_session", { id: child, message, delivery_id: deliveryId });
 
-      outputs.push(...request.recent);
-    }
+        outputs.push(...request.recent);
+      }
 
-    if (request.last.includes(message)) handled();
+      if (request.last.includes(message)) handled();
 
-    return answer("Delivery fixture processed");
-  });
+      return answer("Delivery fixture processed");
+    });
 
-  let failing = true;
-  const realDeliver = Agent.prototype.deliver;
+    let failing = true;
+    const realDeliver = Agent.prototype.deliver;
 
-  const delivery = vi.spyOn(Agent.prototype, "deliver").mockImplementation(async function (
-    this: Agent,
-    input,
-  ) {
-    if (!failing) return realDeliver.call(this, input);
+    const delivery = vi.spyOn(Agent.prototype, "deliver").mockImplementation(async function (
+      this: Agent,
+      input,
+    ) {
+      if (!failing) return realDeliver.call(this, input);
 
-    if (delivery.mock.calls.length === 1)
-      expect(await realDeliver.call(this, input)).toMatchObject({ ok: true });
+      if (delivery.mock.calls.length === 1)
+        expect(await realDeliver.call(this, input)).toMatchObject({ ok: true });
+      else if (refusal) return { ok: false, error: "The receiver now refuses delivery" };
 
-    throw new Error(STORAGE_RESET);
-  });
+      throw new Error(STORAGE_RESET);
+    });
 
-  const send = async (count: number) => {
-    expect(
-      (await post(`${parent}/messages`, { content: sendCommand, requestId: crypto.randomUUID() }))
-        .status,
-    ).toBe(202);
-    await withDeliveryClock(() =>
-      expect.poll(() => outputs.length, { timeout: 6_000 }).toBe(count),
+    const send = async (count: number) => {
+      expect(
+        (await post(`${parent}/messages`, { content: sendCommand, requestId: crypto.randomUUID() }))
+          .status,
+      ).toBe(202);
+      await withDeliveryClock(() =>
+        expect.poll(() => outputs.length, { timeout: 6_000 }).toBe(count),
+      );
+    };
+
+    const toolErrors = async () => {
+      const transcript = await (
+        await SELF.fetch(`https://worker/api/sessions/${parent}`, { headers })
+      ).json<{ entries: { model?: { role: string; toolName?: string; isError?: boolean }[] }[] }>();
+
+      return transcript.entries.flatMap((entry) =>
+        (entry.model ?? []).flatMap((item) =>
+          item.role === "toolResult" && item.toolName === "send_to_session" ? [item.isError] : [],
+        ),
+      );
+    };
+
+    await send(1);
+    expect(await toolErrors()).toEqual([true]);
+    expect(outputs[0]).toMatch(/delivery[^.\n]*unknown|unknown[^.\n]*delivery/i);
+    expect(outputs[0]).not.toMatch(/not delivered|did not take|receiver now refuses/i);
+    expect(outputs[0]).toContain(deliveryId);
+    expect(outputs[0]).toMatch(/(?:resend|retry)[\s\S]*same[\s\S]*delivery_id[\s\S]*safe/i);
+    expect(delivery).toHaveBeenCalledTimes(attempts);
+    const original = delivery.mock.calls[0]?.[0].requestId;
+
+    expect(original).toContain(deliveryId);
+    expect(delivery.mock.calls.map(([input]) => input.requestId)).toEqual(
+      Array(attempts).fill(original),
     );
-  };
+    await expect.poll(() => handled.mock.calls.length).toBe(1);
+    await idle(parent, child);
 
-  const toolErrors = async () => {
-    const transcript = await (
-      await SELF.fetch(`https://worker/api/sessions/${parent}`, { headers })
-    ).json<{ entries: { model?: { role: string; toolName?: string; isError?: boolean }[] }[] }>();
-
-    return transcript.entries.flatMap((entry) =>
-      (entry.model ?? []).flatMap((item) =>
-        item.role === "toolResult" && item.toolName === "send_to_session" ? [item.isError] : [],
-      ),
+    await waitForTurnToSettle(parent);
+    failing = false;
+    await send(2);
+    expect(outputs[1]).toContain(`Delivery \`${deliveryId}\` status=sent:`);
+    expect(await toolErrors()).toEqual([true, false]);
+    expect(delivery).toHaveBeenCalledTimes(attempts + 1);
+    expect(delivery.mock.calls[attempts]?.[0].requestId).toBe(original);
+    expect((await sessionMessages(child)).filter((entry) => entry.text === message)).toHaveLength(
+      1,
     );
-  };
-
-  await send(1);
-  expect(await toolErrors()).toEqual([true]);
-  expect(outputs[0]).toMatch(/delivery[^.\n]*unknown|unknown[^.\n]*delivery/i);
-  expect(outputs[0]).not.toMatch(/not delivered|did not take/i);
-  expect(outputs[0]).toContain(deliveryId);
-  expect(outputs[0]).toMatch(/(?:resend|retry)[\s\S]*same[\s\S]*delivery_id[\s\S]*safe/i);
-  expect(delivery).toHaveBeenCalledTimes(3);
-  const original = delivery.mock.calls[0]?.[0].requestId;
-
-  expect(original).toContain(deliveryId);
-  expect(delivery.mock.calls.map(([input]) => input.requestId)).toEqual(Array(3).fill(original));
-  await expect.poll(() => handled.mock.calls.length).toBe(1);
-  await idle(parent, child);
-
-  await waitForTurnToSettle(parent);
-  failing = false;
-  await send(2);
-  expect(outputs[1]).toContain(`Delivery \`${deliveryId}\` status=sent:`);
-  expect(await toolErrors()).toEqual([true, false]);
-  expect(delivery).toHaveBeenCalledTimes(4);
-  expect(delivery.mock.calls[3]?.[0].requestId).toBe(original);
-  expect((await sessionMessages(child)).filter((entry) => entry.text === message)).toHaveLength(1);
-  expect(handled).toHaveBeenCalledTimes(1);
-});
+    expect(handled).toHaveBeenCalledTimes(1);
+  },
+);
 
 it("rejects an over-length send_to_session message without making a delivery RPC", async () => {
   await env.AGENT.getByName("owner").setSessionObjects(true);
