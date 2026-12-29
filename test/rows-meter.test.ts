@@ -137,6 +137,14 @@ it("flushes one key-value entry for the hour, logs one line, and writes nothing 
     };
 
     expect(lines).toHaveLength(1);
+    expect(Object.keys(line).sort()).toEqual([
+      "calls",
+      "event",
+      "other",
+      "top",
+      "total",
+      "window_s",
+    ]);
     expect(statements).toBe(2);
     expect(line.total.statements).toBe(statements);
     expect(line.window_s).toBeGreaterThanOrEqual(1);

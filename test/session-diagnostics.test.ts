@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { sessionMetadataKey } from "../src/model-defaults";
 import type { SavedSession } from "../src/session-contracts";
 import { signInBrowser } from "./session";
+import { sessionObjectNameOf } from "./session-id";
 
 const origin = "https://worker";
 const ownerName = "owner";
@@ -413,6 +414,76 @@ it("reports an index-not-ready list without changing its rows or readiness reaso
   });
 });
 
+it("shares an instance marker between the owner list and its rows-read meter", async () => {
+  const listLog = vi.spyOn(console, "info").mockImplementation(() => {});
+  const meterLog = vi.spyOn(console, "log").mockImplementation(() => {});
+  expect((await list("all")).status).toBe(200);
+  await runInDurableObject(owner(), (agent) => agent["rows"].flush());
+
+  const serve = eventRows(listLog, "session_list_serve");
+  const page = eventRows(listLog, "session_list_page");
+  expect(serve).toHaveLength(1);
+  expect(page).toHaveLength(1);
+
+  const meterRows = meterLog.mock.calls.flatMap(([line]) =>
+    Predicate.isString(line) && line.startsWith('{"event":"rows_read",') ? [JSON.parse(line)] : [],
+  );
+
+  expect(meterRows).toHaveLength(1);
+
+  const meter = Schema.decodeUnknownSync(
+    Schema.Struct({
+      bootId: Schema.String,
+      instanceAgeMs: Schema.Finite,
+      initGateIoMs: Schema.NullOr(Schema.Finite),
+      role: Schema.Literal("owner"),
+    }),
+  )(meterRows[0]);
+
+  expect(meter.bootId).not.toBe("");
+  expect(meter.bootId).toBe(serve[0]?.bootId);
+  expect(meter.bootId).toBe(page[0]?.bootId);
+  expect(meter.instanceAgeMs).toBeGreaterThanOrEqual(0);
+
+  if (meter.initGateIoMs !== null) expect(meter.initGateIoMs).toBeGreaterThanOrEqual(0);
+});
+
+it("does not check a page baseline for a single-session row lookup", async () => {
+  const sessions = await seed();
+  const active = sessions[0];
+
+  if (active === undefined) throw new Error("Missing row fixture");
+
+  const log = vi.spyOn(console, "info").mockImplementation(() => {});
+  const start = Date.now();
+
+  const response = await SELF.fetch(`${origin}/api/sessions/${active.id}/row`, {
+    headers: { Cookie: cookie },
+  });
+
+  const end = Date.now();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ id: active.id, title: active.title });
+  const rows = eventRows(log, "session_list_serve");
+  expect(rows).toHaveLength(1);
+  expect(eventRows(log, "session_list_page")).toEqual([]);
+
+  for (const row of rows) {
+    expect(row).toMatchObject({
+      single: true,
+      rows: 1,
+      baseline: "not_checked",
+      baselineAgeMs: null,
+    });
+    expectListFields(
+      row,
+      "session_list_serve",
+      { start, end },
+      sessions.map(({ conversation }) => String(conversation)),
+    );
+  }
+});
+
 async function open(path: string) {
   const start = Date.now();
 
@@ -442,37 +513,72 @@ it("logs one first frame per stream open, after send, with UTF-8 byte counts", a
 
   const ids = sessions.map(({ conversation }) => String(conversation));
   const path = `${origin}/api/sessions/${active.id}/events`;
-  const sent: string[] = [];
+  const firstSends = new Map<WebSocket, string>();
   const send = WebSocket.prototype.send;
   vi.spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, data) {
     send.call(this, data);
 
-    if (Predicate.isString(data)) sent.push(data);
+    if (Predicate.isString(data) && !firstSends.has(this)) firstSends.set(this, data);
   });
-  const handoffs: { readonly frame: string | undefined; readonly count: number }[] = [];
+  const handoffs: ReadonlyMap<WebSocket, string>[] = [];
 
   const log = vi.spyOn(console, "info").mockImplementation((message) => {
-    if (message === "session_stream_first_frame")
-      handoffs.push({ frame: sent.at(-1), count: sent.length });
+    if (message === "session_stream_first_frame") handoffs.push(new Map(firstSends));
   });
+
+  async function serverSocket(previous?: WebSocket) {
+    let server: WebSocket | undefined;
+    await runInDurableObject(owner(), (_, state) => {
+      const sockets = state.getWebSockets(`sid:${sid}`);
+      expect(sockets).toHaveLength(previous === undefined ? 1 : 2);
+      server = sockets.find((socket) => socket !== previous);
+    });
+
+    if (server === undefined) throw new Error("Missing server socket for the upgrade");
+
+    return server;
+  }
 
   const first = await open(path);
 
   try {
-    await expect.poll(() => first.frames.length).toBe(1);
+    await expect.poll(() => first.frames.length).toBeGreaterThanOrEqual(1);
+    const firstServer = await serverSocket();
     const firstRows = eventRows(log, "session_stream_first_frame");
+    const update = "Diagnostic stream update between opens";
+    await runInDurableObject(owner(), async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        await tx.appendEntry(active.conversation, {
+          kind: "pi.input",
+          model: [{ role: "user", content: update, timestamp: 200 }],
+        });
+      }, BACKGROUND_CONTEXT);
+    });
+    await expect
+      .poll(() => first.frames.slice(1).some((frame) => frame.includes(update)))
+      .toBe(true);
+    expect(eventRows(log, "session_stream_first_frame")).toEqual(firstRows);
+
     const second = await open(path);
 
     try {
-      await expect.poll(() => second.frames.length).toBe(1);
+      await expect.poll(() => second.frames.length).toBeGreaterThanOrEqual(1);
+      const secondServer = await serverSocket(firstServer);
       const secondRows = eventRows(log, "session_stream_first_frame");
-      const received = [first, second];
+
+      const received = [
+        { ...first, server: firstServer },
+        { ...second, server: secondServer },
+      ];
+
       const boundsEnd = Date.now();
 
       await evictDurableObject(owner());
+      const firstBeforeResume = first.frames.length;
+      const secondBeforeResume = second.frames.length;
       await runInDurableObject(owner(), () => {});
-      await expect.poll(() => first.frames.length).toBeGreaterThanOrEqual(2);
-      await expect.poll(() => second.frames.length).toBeGreaterThanOrEqual(2);
+      await expect.poll(() => first.frames.length).toBeGreaterThan(firstBeforeResume);
+      await expect.poll(() => second.frames.length).toBeGreaterThan(secondBeforeResume);
       expect(eventRows(log, "session_stream_first_frame")).toEqual(secondRows);
 
       expect(firstRows).toHaveLength(1);
@@ -495,7 +601,7 @@ it("logs one first frame per stream open, after send, with UTF-8 byte counts", a
         expect(frame).toContain(active.prompt);
         const bytes = new TextEncoder().encode(frame).byteLength;
         expect(bytes).toBeGreaterThan(frame.length);
-        expect(handoffs[i]).toEqual({ frame, count: i + 1 });
+        expect(handoffs[i]?.get(socket.server)).toBe(frame);
         expect(row).toMatchObject({ entries, bytes, existingStreamView: i > 0 });
 
         for (const key of ["upgradeToFirstFrameIoMs", "upgradeSignInIoMs", "frameSignInIoMs"])
@@ -507,6 +613,49 @@ it("logs one first frame per stream open, after send, with UTF-8 byte counts", a
     }
   } finally {
     first.socket.close();
+  }
+});
+
+it("reports the session role when a stream opens on its own object", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("credential:openai", {
+      type: "oauth",
+      access: `eyJhbGciOiJub25lIn0.${btoa(
+        JSON.stringify({
+          "https://api.openai.com/auth": { chatgpt_account_id: "diagnostics-fixture-account" },
+          exp: 9_999_999_999,
+        }),
+      )}.signature`,
+      refresh: "diagnostics-fixture-refresh",
+      expires: Date.now() + 86_400_000,
+    }),
+  );
+  await owner().setSessionObjects(false, undefined, { web: true });
+
+  const created = await owner().createWebSession({
+    model: "gpt-6-luna",
+    requestId: crypto.randomUUID(),
+  });
+
+  if ("error" in created) throw new Error("Could not create the dedicated stream fixture");
+
+  const log = vi.spyOn(console, "info").mockImplementation(() => {});
+  const { socket, frames } = await open(`${origin}/api/sessions/${created.publicId}/events`);
+
+  try {
+    await expect.poll(() => frames.length).toBeGreaterThanOrEqual(1);
+    expect(eventRows(log, "session_stream_first_frame")).toEqual([
+      expect.objectContaining({
+        role: "session",
+        existingStreamView: false,
+        bootId: expect.any(String),
+      }),
+    ]);
+    const row = eventRows(log, "session_stream_first_frame")[0];
+    expect(row?.bootId).not.toContain(created.publicId);
+    expect(row?.bootId).not.toContain(sessionObjectNameOf(created.publicId));
+  } finally {
+    socket.close();
   }
 });
 
