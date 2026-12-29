@@ -215,6 +215,167 @@ it("rejects pending CDP commands when the connection closes", async () => {
 // SAFETY: Only identity is tested; the mocked BrowserRun never calls this Fetcher.
 const unusedOutbound = {} as Fetcher;
 
+const newTargetError = (status: number) =>
+  Object.assign(new Error(`Failed to create new tab: ${status}`), { name: "BrowserBindingError" });
+
+it("reacquires a fresh session after a new-target 410 and navigates and runs actions exactly once", async () => {
+  const { browser, socket, bindings } = fixture();
+  const order: string[] = [];
+  browser.devtools.newTarget.mockRejectedValueOnce(newTargetError(410));
+  browser.acquire.mockResolvedValueOnce({ sessionId: "stale" }).mockImplementationOnce(async () => {
+    order.push("acquire fresh browser");
+
+    return { sessionId: "session" };
+  });
+  browser.closeSession.mockImplementationOnce(async () => {
+    await Promise.resolve();
+    order.push("stale close complete");
+
+    return "closed";
+  });
+
+  const result = await capturePreview(
+    bindings,
+    unusedOutbound,
+    "one.test",
+    { action: "screenshot", path: "/hello", actions: [{ press: "Enter" }] },
+    ["api.example.com"],
+    { key: "key-1", hostname: "ingress.example.com" },
+  );
+
+  const options = {
+    keepAlive: 60_000,
+    outboundByHost: { "one.test": unusedOutbound },
+    guardrails: { allowedDomains: ["api.example.com", "ingress.example.com"] },
+  };
+
+  expect(order).toEqual(["stale close complete", "acquire fresh browser"]);
+  expect(browser.acquire.mock.calls).toEqual([[options], [options]]);
+  expect(browser.devtools.newTarget.mock.calls).toEqual([
+    ["stale", "about:blank"],
+    ["session", "about:blank"],
+  ]);
+  expect(browser.closeSession.mock.calls).toEqual([["stale"], ["session"]]);
+  expect(browser.connectSession.mock.calls).toEqual([["session", { targetId: "page" }]]);
+  expect(
+    socket.commands.filter(({ method }) => method === "Page.navigate").map(({ params }) => params),
+  ).toEqual([{ url: "http://one.test/hello" }]);
+  expect(
+    socket.commands
+      .filter(({ method }) => method === "Input.dispatchKeyEvent")
+      .map(({ params }) => [params.type, params.key]),
+  ).toEqual([
+    ["keyDown", "Enter"],
+    ["keyUp", "Enter"],
+  ]);
+  expect(result.output.some((block) => block.type === "image")).toBe(true);
+});
+
+it("stops after two new-target 410s and propagates the retry's binding error unchanged", async () => {
+  const { browser, bindings } = fixture();
+  const error = newTargetError(410);
+  browser.devtools.newTarget
+    .mockRejectedValueOnce(newTargetError(410))
+    .mockRejectedValueOnce(error);
+  browser.acquire.mockResolvedValueOnce({ sessionId: "stale" });
+
+  await expect(
+    capturePreview(bindings, unusedOutbound, "one.test", { action: "screenshot" }),
+  ).rejects.toBe(error);
+  expect(browser.acquire).toHaveBeenCalledTimes(2);
+  expect(browser.devtools.newTarget).toHaveBeenCalledTimes(2);
+  expect(browser.closeSession.mock.calls).toEqual([["stale"], ["session"]]);
+  expect(browser.connectSession).not.toHaveBeenCalled();
+});
+
+it("does not retry a non-410 new-target error", async () => {
+  const { browser, bindings } = fixture();
+  const error = newTargetError(500);
+  browser.devtools.newTarget.mockRejectedValueOnce(error);
+
+  await expect(
+    capturePreview(bindings, unusedOutbound, "one.test", { action: "screenshot" }),
+  ).rejects.toBe(error);
+  expect(browser.acquire).toHaveBeenCalledOnce();
+  expect(browser.devtools.newTarget).toHaveBeenCalledOnce();
+  expect(browser.closeSession).toHaveBeenCalledExactlyOnceWith("session");
+  expect(browser.connectSession).not.toHaveBeenCalled();
+});
+
+it("still retries and reports the new-target error if closing either failed session rejects", async () => {
+  const { browser, bindings } = fixture();
+  const error = newTargetError(500);
+  browser.devtools.newTarget
+    .mockRejectedValueOnce(newTargetError(410))
+    .mockRejectedValueOnce(error);
+  browser.acquire.mockResolvedValueOnce({ sessionId: "stale" });
+  browser.closeSession.mockRejectedValue(new Error("close failed"));
+
+  await expect(
+    capturePreview(bindings, unusedOutbound, "one.test", { action: "screenshot" }),
+  ).rejects.toBe(error);
+  expect(browser.acquire).toHaveBeenCalledTimes(2);
+  expect(browser.closeSession.mock.calls).toEqual([["stale"], ["session"]]);
+});
+
+it("does not reacquire or navigate when cancelled during stale-session cleanup", async () => {
+  const { browser, socket, bindings } = fixture();
+  const abort = new AbortController();
+  const cancelled = new DOMException("Screenshot cancelled", "AbortError");
+  browser.devtools.newTarget.mockRejectedValueOnce(newTargetError(410));
+  browser.closeSession.mockImplementationOnce(async () => {
+    abort.abort(cancelled);
+
+    return "closed";
+  });
+
+  await expect(
+    capturePreview(
+      bindings,
+      unusedOutbound,
+      "one.test",
+      { action: "screenshot" },
+      [],
+      undefined,
+      abort.signal,
+    ),
+  ).rejects.toBe(cancelled);
+  expect(browser.acquire).toHaveBeenCalledOnce();
+  expect(browser.closeSession).toHaveBeenCalledExactlyOnceWith("session");
+  expect(browser.devtools.newTarget).toHaveBeenCalledOnce();
+  expect(browser.connectSession).not.toHaveBeenCalled();
+  expect(socket.commands).toEqual([]);
+});
+
+it("closes the fresh session without creating a tab when cancelled during its acquisition", async () => {
+  const { browser, socket, bindings } = fixture();
+  const abort = new AbortController();
+  const cancelled = new DOMException("Screenshot cancelled", "AbortError");
+  browser.devtools.newTarget.mockRejectedValueOnce(newTargetError(410));
+  browser.acquire.mockResolvedValueOnce({ sessionId: "stale" }).mockImplementationOnce(async () => {
+    abort.abort(cancelled);
+
+    return { sessionId: "session" };
+  });
+
+  await expect(
+    capturePreview(
+      bindings,
+      unusedOutbound,
+      "one.test",
+      { action: "screenshot" },
+      [],
+      undefined,
+      abort.signal,
+    ),
+  ).rejects.toBe(cancelled);
+  expect(browser.acquire).toHaveBeenCalledTimes(2);
+  expect(browser.closeSession.mock.calls).toEqual([["stale"], ["session"]]);
+  expect(browser.devtools.newTarget).toHaveBeenCalledExactlyOnceWith("stale", "about:blank");
+  expect(browser.connectSession).not.toHaveBeenCalled();
+  expect(socket.commands).toEqual([]);
+});
+
 it("says when the page loaded but the waitFor selector never appeared", async () => {
   const { socket, browser, bindings } = fixture(undefined, (socket) => {
     socket.evaluations = [

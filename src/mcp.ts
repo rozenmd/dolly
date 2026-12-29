@@ -1212,7 +1212,7 @@ export class McpConnections {
           );
       };
 
-      const { result, images } = await runCode(
+      const { result, images, showRegexAdvisory } = await runCode(
         code,
         usable,
         async (name, tool, args) => {
@@ -1238,7 +1238,7 @@ export class McpConnections {
 
       ended = true;
 
-      return resultOutput(result, images, unavailable, sent);
+      return resultOutput(result, images, unavailable, sent, showRegexAdvisory);
     } finally {
       ended = true;
 

@@ -807,3 +807,99 @@ it("leaves a session hosted in owner reading its credential on every request, as
     await runInDurableObject(owner(), (agent) => agent["borrowedCredentials"] ?? null),
   ).toBeNull();
 }, 30_000);
+
+const credentialTimeoutMessage = "Durable Object storage operation exceeded timeout";
+
+async function loseFirstCredentialRead() {
+  return runInDurableObject(owner(), (agent) => {
+    const storage = agent["credentials"].storage;
+    const read = storage.get.bind(storage);
+    const key = "credential:openai";
+    const reads: string[] = [];
+    const put = vi.spyOn(storage, "put");
+    const remove = vi.spyOn(storage, "delete");
+
+    vi.spyOn(storage, "get").mockImplementation(async (keys, options) => {
+      if (Object.is(keys, key)) {
+        reads.push(key);
+
+        if (reads.length === 1) throw new Error(credentialTimeoutMessage);
+      }
+
+      return read(keys, options);
+    });
+
+    return { reads, put, remove };
+  });
+}
+
+function generateWithStoredCredential(stub: DurableObjectStub<Agent>) {
+  return runInDurableObject(stub, (agent) => {
+    const models = agent["models"];
+    const model = models.getModel("openai", MODEL);
+
+    if (model === undefined) throw new Error(`${MODEL} is not in the catalogue`);
+
+    return models.completeSimple(
+      model,
+      { messages: [{ role: "user", content: "Read the saved credential", timestamp: Date.now() }] },
+      { transport: "sse", timeoutMs: 10_000, cacheRetention: "none", disableContinuation: true },
+    );
+  });
+}
+
+it.each(["owner", "homed"] as const)(
+  "fails after one credential storage timeout without a provider call, refresh, or write (%s)",
+  async (host) => {
+    const { publicId, stub } = spawned();
+
+    if (host === "homed") await adopt(stub, publicId);
+    const { reads, put, remove } = await loseFirstCredentialRead();
+    const upstream = mockFetch(async () => answer("Unexpected response"));
+    const refresh = vi.spyOn(Agent.prototype, "ownerRefreshCredential");
+    const outcome = await generateWithStoredCredential(host === "owner" ? owner() : stub);
+
+    expect(outcome.stopReason).toBe("error");
+    expect(outcome.errorMessage).toBe(
+      `Credential store read failed for openai: ${credentialTimeoutMessage}`,
+    );
+    expect(reads).toHaveLength(1);
+    expect(upstream).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  },
+);
+
+it("coalesces homed credential reads on a storage timeout and borrows again after failure", async () => {
+  const { publicId, name, stub } = spawned();
+  await adopt(stub, publicId);
+  const credentials = countCredentialRpcs();
+  const { reads } = await loseFirstCredentialRead();
+
+  await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const store = agent["borrowedCredentials"];
+
+    if (store === undefined) throw new Error("a session object has no borrowed credential store");
+    const failed = await Promise.allSettled([store.read("openai"), store.read("openai")]);
+
+    expect(failed).toEqual([
+      {
+        status: "rejected",
+        reason: expect.objectContaining({ message: credentialTimeoutMessage }),
+      },
+      {
+        status: "rejected",
+        reason: expect.objectContaining({ message: credentialTimeoutMessage }),
+      },
+    ]);
+    expect(credentials).toHaveBeenCalledOnce();
+    expect(reads).toHaveLength(1);
+
+    const recovered = await Promise.all([store.read("openai"), store.read("openai")]);
+
+    expect(recovered.map(tokenOf)).toEqual([accessToken("first"), accessToken("first")]);
+    expect(credentials).toHaveBeenCalledTimes(2);
+    expect(reads).toHaveLength(2);
+  });
+});

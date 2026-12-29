@@ -130,9 +130,14 @@ export function selectRepository(
     (item) => item?.repository.toLowerCase() === input.repository.toLowerCase(),
   );
 
-  if (existing && input.ref && existing.ref !== input.ref)
+  if (existing && input.ref && input.ref !== existing.ref && input.ref !== existing.branch)
     throw new Error(
-      "This repository already has a checkout at another ref; switch without a ref to preserve its changes",
+      `Configured base ref: ${JSON.stringify(existing.ref)}${existing.branch ? ` (configured working branch: ${JSON.stringify(existing.branch)})` : ""}. ` +
+        "Call checkout/attach without ref or with either configured name to reuse the checkout, not switch, resolve or verify HEAD or refresh a remote branch; run git rev-parse HEAD. " +
+        "To read another commit, git fetch origin <full sha> or git fetch origin refs/pull/<N>/head, " +
+        "pin the SHA with git rev-parse 'FETCH_HEAD^{commit}', then use git show <sha>:<path> or git diff <base sha>...<sha> if a merge base is available. " +
+        "To test trusted code, use git worktree add --detach <path> <sha> with a fresh sibling path outside the checkout. " +
+        "Install dependencies there from scratch; never symlink or copy node_modules. Remove it with git worktree remove <path>.",
     );
 
   if (!existing) {

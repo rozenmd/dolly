@@ -48,6 +48,9 @@ export const InstructionRefusalReason = Schema.Literals([
   "ancestry_unavailable",
   "revision_or_rpc_failure",
   "storage_unavailable",
+  "storage_transient_exhausted",
+  "storage_read_error",
+  "epoch",
 ]);
 
 export type InstructionRefusalReason = typeof InstructionRefusalReason.Type;
@@ -86,7 +89,8 @@ export const InstructionContext = defineDoc<ContextEpoch>({
 export async function instructionFiles(
   env: Env,
   audience: Audience,
-): Promise<InstructionFileSection[]> {
+  signal?: AbortSignal,
+): Promise<{ sections: InstructionFileSection[]; refusalReason?: InstructionRefusalReason }> {
   const candidates = [
     { source: "global", scope: GLOBAL_SCOPE_KEY, file: "AGENTS", label: "Global AGENTS" },
     { source: "scope", scope: audience.leader, file: "AGENTS", label: "Leader AGENTS" },
@@ -105,15 +109,17 @@ export async function instructionFiles(
     }
   }
 
-  const options = { fresh: true, files };
-
-  let heads = files.size
-    ? await readHeads(env, files.keys(), options)
+  const heads = files.size
+    ? await readHeads(env, files.keys(), { fresh: true, files, signal })
     : new Map<string, Revision | null>();
 
-  if (!(heads instanceof Map)) heads = await readHeads(env, files.keys(), options);
+  const refusalReason = audience.uncertain
+    ? (audience.refusalReason ?? "revision_or_rpc_failure")
+    : heads instanceof Map
+      ? undefined
+      : (heads.reason ?? "storage_unavailable");
 
-  return candidates.map(({ source, label, file, scope }) => {
+  const sections = candidates.map<InstructionFileSection>(({ source, label, file, scope }) => {
     const section: Pick<InstructionSection, "source" | "label" | "file" | "scope"> = {
       source,
       label,
@@ -156,6 +162,8 @@ export async function instructionFiles(
       reason: `${present ? "Included" : "Absent"}: ${audience.reason}${present ? "" : "; file missing or empty"}.`,
     };
   });
+
+  return { sections, refusalReason };
 }
 
 export function holdInstructionNotes(

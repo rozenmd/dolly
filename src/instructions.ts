@@ -1,5 +1,11 @@
 import * as Schema from "effect/Schema";
 import { isLocalConversationId, parsePublicId } from "./session-id";
+import {
+  isTransientStorageReadError,
+  retryStorageRead,
+  withStorageReadBudget,
+  type StorageReadBudget,
+} from "./storage-read-retry";
 
 export const InstructionFile = Schema.Literals(["AGENTS", "CREW", "NOTES"]);
 
@@ -137,6 +143,14 @@ const notFound = { kind: "not-found" } as const;
 
 export type InstructionUnavailable = typeof unavailable;
 
+type HeadReadFailure = "storage_transient_exhausted" | "storage_read_error";
+
+class InstructionHeadReadError extends Error {
+  constructor(readonly reason: HeadReadFailure) {
+    super(reason);
+  }
+}
+
 type InstructionStorage = { INSTRUCTIONS: Pick<R2Bucket, "get" | "put"> };
 
 type StoredHead = { revision: Revision; etag: string } | null;
@@ -171,21 +185,47 @@ type CacheEntry = { expires: number; head?: StoredHead };
 
 const caches = new WeakMap<InstructionStorage["INSTRUCTIONS"], Map<string, CacheEntry>>();
 
-async function revalidate(env: InstructionStorage, key: string, held: StoredHead | undefined) {
-  if (!held) return getHead(env, key);
+async function revalidate(
+  env: InstructionStorage,
+  key: string,
+  held: StoredHead | undefined,
+  budget: StorageReadBudget,
+) {
+  const get = (): Promise<R2Object | R2ObjectBody | null> =>
+    held
+      ? env.INSTRUCTIONS.get(key, { onlyIf: { etagDoesNotMatch: held.etag } })
+      : env.INSTRUCTIONS.get(key);
 
-  const object = await env.INSTRUCTIONS.get(key, { onlyIf: { etagDoesNotMatch: held.etag } });
+  const loaded = await retryStorageRead(async () => {
+    const object = await get();
 
-  if (object === null) return null;
+    if (object === null) return null;
+    budget.signal.throwIfAborted();
 
-  if ("body" in object) return { revision: await readObject(object), etag: object.etag };
+    return { etag: object.etag, text: "body" in object ? await object.text() : undefined };
+  }, budget).catch((error) => {
+    throw new InstructionHeadReadError(
+      error instanceof Error && isTransientStorageReadError(error)
+        ? "storage_transient_exhausted"
+        : "storage_read_error",
+    );
+  });
 
-  if (object.etag === held.etag) return held;
+  if (loaded === null) return null;
+
+  if (loaded.text !== undefined) return { revision: parseRevision(loaded.text), etag: loaded.etag };
+
+  if (held && loaded.etag === held.etag) return held;
 
   throw new Error("Instruction ETag changed without a body");
 }
 
-async function cachedHead(env: InstructionStorage, key: string, fresh = false) {
+async function cachedHead(
+  env: InstructionStorage,
+  key: string,
+  fresh: boolean,
+  budget: StorageReadBudget,
+) {
   let cache = caches.get(env.INSTRUCTIONS);
 
   if (!cache) {
@@ -214,7 +254,7 @@ async function cachedHead(env: InstructionStorage, key: string, fresh = false) {
   }
 
   try {
-    const head = await revalidate(env, key, held?.head);
+    const head = await revalidate(env, key, held?.head, budget);
 
     entry.head = head;
 
@@ -231,26 +271,41 @@ export async function readHeads(
   options?: {
     fresh: boolean;
     files: ReadonlyMap<InstructionScopeKey, ReadonlySet<InstructionFile>>;
+    signal?: AbortSignal;
   },
-): Promise<Map<string, Revision | null> | InstructionUnavailable> {
-  const heads = new Map<string, Revision | null>();
+): Promise<Map<string, Revision | null> | (InstructionUnavailable & { reason?: HeadReadFailure })> {
+  return withStorageReadBudget(async (budget) => {
+    const heads = new Map<string, Revision | null>();
 
-  try {
-    for (const scopeKey of new Set(scopeKeys)) {
-      const files = options?.files.get(scopeKey) ?? filesForScopeKey(scopeKey);
+    try {
+      for (const scopeKey of new Set(scopeKeys)) {
+        const files = options?.files.get(scopeKey) ?? filesForScopeKey(scopeKey);
 
-      await Promise.all(
-        [...files].map(async (file) => {
-          const head = await cachedHead(env, headKey(scopeKey, file), options?.fresh);
-          heads.set(headMapKey(scopeKey, file), head?.revision ?? null);
-        }),
-      );
+        await Promise.all(
+          [...files].map(async (file) => {
+            const head = await cachedHead(
+              env,
+              headKey(scopeKey, file),
+              options?.fresh ?? false,
+              budget,
+            );
+
+            heads.set(headMapKey(scopeKey, file), head?.revision ?? null);
+          }),
+        );
+      }
+
+      options?.signal?.throwIfAborted();
+
+      return heads;
+    } catch (error) {
+      options?.signal?.throwIfAborted();
+
+      return error instanceof InstructionHeadReadError
+        ? { ...unavailable, reason: error.reason }
+        : unavailable;
     }
-
-    return heads;
-  } catch {
-    return unavailable;
-  }
+  }, options?.signal);
 }
 
 export async function readFile(
