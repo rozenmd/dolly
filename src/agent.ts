@@ -11894,11 +11894,8 @@ export class Agent extends DurableObject<Env> {
               return { decline: true };
             }
 
-            if (!samePolicy(epoch?.revisions ?? [], policyRevisions(files))) {
-              this.stageInstructionRefusal(api.taskId, { kind: "decline", code: "epoch" });
-
+            if (!samePolicy(epoch?.revisions ?? [], policyRevisions(files)))
               return { decline: true };
-            }
 
             return undefined;
           },

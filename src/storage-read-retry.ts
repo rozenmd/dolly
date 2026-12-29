@@ -19,14 +19,19 @@ export function isTransientStorageReadError(error: Error, storage: StorageRead):
   const code = "code" in error ? error.code : undefined;
   const status = "status" in error ? error.status : undefined;
 
+  const message = error.message.replace(
+    /^(?:(?:r2 )?(?:get|read|text)(?: failed)?:\s*|r2\s+)/i,
+    "",
+  );
+
   return (
     error.name === "TimeoutError" ||
     code === 10058 ||
     code === "ETIMEDOUT" ||
     code === "ECONNRESET" ||
     (isNumber(status) && [429, 500, 502, 503, 504].includes(status)) ||
-    /^(?:(?:r2 )?(?:get|read|text)(?: failed)?:\s*|r2\s+)?(?:timeout\b|timed out\b|(?:operation |request )(?:timed out|exceeded timeout)\b|(?:temporarily )?unavailable\b|service unavailable\b|(?:we encountered an |an )?internal (?:server )?error\b|reduce your rate of simultaneous reads\b|transient (?:storage )?(?:error|failure)\b)/i.test(
-      error.message,
+    /^(?:429\b|50[0234]\b|timeout\b|timed out\b|(?:operation |request )(?:timed out|exceeded timeout)\b|(?:temporarily )?unavailable\b|service unavailable\b|(?:we encountered an |an )?internal (?:server )?error\b|reduce your rate of simultaneous reads\b|transient (?:storage )?(?:error|failure)\b)/i.test(
+      message,
     )
   );
 }
