@@ -39,6 +39,7 @@ export type ShellJobStatus = {
   readonly timedOut?: boolean;
 
   readonly stopped?: boolean;
+  readonly stopSignalMatched?: boolean;
   readonly startedAt?: number;
   readonly finishedAt?: number;
   readonly stdout?: string;
@@ -50,7 +51,7 @@ export type ShellJobStatus = {
 
 export type ShellJobOutcome = Pick<
   ShellJobStatus,
-  "state" | "exitCode" | "timedOut" | "stopped" | "finishedAt"
+  "state" | "exitCode" | "timedOut" | "stopped" | "stopSignalMatched" | "finishedAt"
 >;
 
 export type ShellJobRecord = {
@@ -61,6 +62,7 @@ export type ShellJobRecord = {
   outcome?: ShellJobOutcome;
 
   stopped?: boolean;
+  stopDelivered?: boolean;
 };
 
 export const SHELL_BACKGROUND_INSTRUCTION =

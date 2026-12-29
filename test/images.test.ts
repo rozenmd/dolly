@@ -2,9 +2,10 @@ import { env } from "cloudflare:workers";
 import { reset } from "cloudflare:test";
 import { beforeEach, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   MAX_IMAGE_BYTES,
+  MissingRequiredImage,
   omittedImage,
   PromptImage,
   resolveAttachments,
@@ -190,6 +191,44 @@ it("always hydrates every attachment of the newest prompt, past the budget", asy
   );
 
   expect(roomy.map((message) => message.content)).toEqual([[image(1)], [image(3)]]);
+});
+
+it("replaces a missing historical tool screenshot but refuses a required one", async () => {
+  const [shot] = await storeImages(env.SCREENSHOTS, [
+    { mimeType: "image/png", data: btoa("tool screenshot") },
+  ]);
+
+  const tool: ToolResultMessage = {
+    role: "toolResult",
+    toolCallId: "call",
+    toolName: "preview",
+    content: [shot],
+    isError: false,
+    timestamp: 2,
+  };
+
+  await env.SCREENSHOTS.delete(shot.data.slice(5));
+  await expect(resolveAttachments(env.SCREENSHOTS, [tool])).rejects.toMatchObject({
+    source: "toolResult",
+    message: new MissingRequiredImage("toolResult").message,
+  });
+  const prompt: Message = { role: "user", content: "Continue", timestamp: 4 };
+
+  expect(
+    await resolveAttachments(env.SCREENSHOTS, [tool, prompt], { isCurrentImage: () => false }),
+  ).toEqual([
+    {
+      ...tool,
+      content: [
+        {
+          type: "text",
+          text: "[Dolly: an image attached earlier in this conversation is no longer available.]",
+        },
+      ],
+    },
+    prompt,
+  ]);
+  expect(tool.content).toEqual([shot]);
 });
 
 it("accepts the exact decoded size limit but rejects the next byte", () => {

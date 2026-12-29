@@ -1110,6 +1110,13 @@ type Reply = typeof ToolReply.Type;
 
 const decodeReply = Schema.decodeUnknownOption(ToolReply);
 
+const decodeShellJobDetails = Schema.decodeUnknownOption(
+  Schema.Struct({
+    stopSignalMatched: Schema.optional(Schema.Boolean),
+    stopCommandExitCode: Schema.optional(Schema.Number),
+  }),
+);
+
 const decodeCommand = Schema.decodeUnknownOption(Schema.Struct({ command: Schema.String }));
 
 const decodeOperation = Schema.decodeUnknownOption(
@@ -1373,13 +1380,21 @@ function summarize(
 
 export function toolFailure(
   result: ToolExecutionResult,
-  call?: { readonly arguments?: object },
+  call?: { readonly name?: string; readonly arguments?: object },
   safe: (text: string) => string = (text) => text,
 ): string | undefined {
   const failures: string[] = [];
   let guided = false;
   const command = Option.getOrUndefined(decodeCommand(call?.arguments))?.command;
   const operation = Option.getOrUndefined(decodeOperation(call?.arguments))?.operation;
+
+  const jobDetails =
+    call?.name === "shell_jobs"
+      ? Option.getOrUndefined(decodeShellJobDetails(result.details))
+      : undefined;
+
+  if (jobDetails?.stopCommandExitCode !== undefined && jobDetails.stopCommandExitCode !== 0)
+    failures.push(`Shell job stop command exited with code ${jobDetails.stopCommandExitCode}`);
 
   for (const diagnostic of result.diagnostics ?? []) {
     if (diagnostic.severity === "error") failures.push(head(safe(diagnostic.message), FIELD_MAX));
@@ -1407,10 +1422,20 @@ export function toolFailure(
       continue;
     }
 
+    const stopped =
+      jobDetails?.stopSignalMatched === true &&
+      !result.isError &&
+      !value.timedOut &&
+      value.state === "exited" &&
+      (value.exitCode === 143 || value.exitCode === 137);
+
     if (
       value.ok === false ||
       value.error ||
-      (value.exitCode !== undefined && value.exitCode !== 0 && !expectedOutcome(value, command)) ||
+      (value.exitCode !== undefined &&
+        value.exitCode !== 0 &&
+        !stopped &&
+        !expectedOutcome(value, command)) ||
       (result.isError && value.exitCode === undefined)
     ) {
       const summary = summarize(value, command, safe, operation);

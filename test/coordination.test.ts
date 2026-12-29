@@ -840,6 +840,51 @@ it("lets a parent look in on and cancel a running child with task_status and can
   expect(await sessionMessages(parent)).toEqual([]);
 });
 
+it("refuses spawn_task at depth two without diagnosing it as a platform error", async () => {
+  let outputs: readonly string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (!request.last.includes("Attempt one hop too far")) return answer("Fixture ready");
+
+    if (request.recent.length === 0)
+      return toolCall("spawn_task", { prompt: "Unstarted child", mode: "scratch" });
+
+    outputs = request.recent;
+
+    return answer("Refused");
+  });
+
+  const parent = await root();
+  const child = await spawn(parent);
+  const grandchild = await spawn(child.id);
+
+  await idle(child.id, grandchild.id);
+
+  const logs = vi.spyOn(console, "warn");
+
+  const sent = await post(`${grandchild.id}/messages`, {
+    content: "Attempt one hop too far",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(202);
+  await expect
+    .poll(() => outputs, { timeout: 8_000 })
+    .toEqual([
+      "spawn_task refused: this session is already 2 spawn hops from a human-created session (max 2). Do the work here, or report back to your parent instead of delegating further.",
+    ]);
+  expect(logs.mock.calls.filter(([event]) => event === "spawn_task_subrequest_depth")).toEqual([]);
+
+  const response = await SELF.fetch(`https://worker/api/sessions/${grandchild.id}/children`, {
+    headers,
+  });
+
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ children: [], total: 0, running: 0 });
+});
+
 it("enforces the spawn depth on the server, and lets a follow-up start an idle child with many working", async () => {
   let block = false;
 
@@ -2146,9 +2191,13 @@ it("builds spawn_task from the real schema", () => {
     throw new Error("building tools needs no harness");
   }).tools();
 
-  expect(tools.map((tool) => tool.name)).toContain("spawn_task");
-  expect(tools.find((tool) => tool.name === "spawn_task")?.description).toContain(
+  const spawn = tools.find((tool) => tool.name === "spawn_task");
+
+  expect(spawn?.description).toContain(
     "starts from the pushed branch if it exists on origin, otherwise from your base ref",
+  );
+  expect(spawn?.description).toContain(
+    "A spawn can fail with the platform subrequest depth limit; check list_children first, then re-issue the spawn alone in a later step only if it failed in preflight and the child is absent.",
   );
 });
 

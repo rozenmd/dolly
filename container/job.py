@@ -190,10 +190,14 @@ def run(directory, deadline_seconds):
                 pump(0.05)
             break
 
+    sent = set()
     if stopped:
         for sig in (signal.SIGTERM, signal.SIGKILL):
+            child_running = child.poll() is None
             try:
                 os.killpg(child.pid, sig)
+                if child_running:
+                    sent.add(sig)
             except ProcessLookupError:
                 pass
             if sig == signal.SIGTERM:
@@ -221,6 +225,8 @@ def run(directory, deadline_seconds):
         outcome["timedOut"] = True
     elif stopped:
         outcome["stopped"] = True
+        if -code in sent:
+            outcome["stopSignalMatched"] = True
     write_json(os.path.join(directory, "exit"), outcome)
     sys.exit(exit_code if not stopped else 128 + stopped)
 

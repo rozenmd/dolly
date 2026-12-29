@@ -350,6 +350,7 @@ const JobReport = Schema.Struct({
   exitCode: Schema.optional(Schema.Number),
   timedOut: Schema.optional(Schema.Boolean),
   stopped: Schema.optional(Schema.Boolean),
+  stopSignalMatched: Schema.optional(Schema.Boolean),
   startedAt: Schema.optional(Schema.NullOr(Schema.Number)),
   finishedAt: Schema.optional(Schema.Number),
   stdout: Schema.optional(Schema.String),
@@ -2101,6 +2102,23 @@ export class Sandbox extends DurableObject<Env> {
     return running;
   });
 
+  private updateJobRecord(
+    record: ShellJobRecord,
+    patch: Partial<Pick<ShellJobRecord, "stopped" | "stopDelivered" | "outcome">>,
+  ) {
+    return attempt("sandbox.job.record", () =>
+      this.ctx.storage.transaction(async (tx) => {
+        const key = `${JOB_RECORD_PREFIX}${record.id}`;
+        const current = await tx.get<ShellJobRecord>(key);
+        const updated = { ...(current ?? record), ...patch };
+
+        if (current) await tx.put(key, updated);
+
+        return updated;
+      }),
+    );
+  }
+
   private probeJob = Effect.fn("Sandbox.probeJob")(function* (
     this: Sandbox,
     record: ShellJobRecord,
@@ -2144,17 +2162,26 @@ export class Sandbox extends DurableObject<Env> {
         exitCode: status.exitCode,
         timedOut: status.timedOut,
         stopped: status.stopped ?? record.stopped,
+        stopSignalMatched: status.stopSignalMatched,
         finishedAt: status.finishedAt ?? Date.now(),
       };
 
-      yield* attempt("sandbox.job.record", () =>
-        this.ctx.storage.put(`${JOB_RECORD_PREFIX}${record.id}`, { ...record, outcome }),
-      );
+      record = yield* this.updateJobRecord(record, { outcome });
 
       if (status.state === "exited" && this.prepared) yield* this.markUnsaved();
     }
 
-    return { ...status, stopped: status.stopped ?? record.stopped };
+    const { stopSignalMatched, ...visible } = status;
+
+    return {
+      ...visible,
+      stopped: status.stopped ?? record.stopped,
+      ...(record.stopDelivered &&
+        status.state === "exited" &&
+        stopSignalMatched && {
+          stopSignalMatched,
+        }),
+    };
   });
 
   shellJobStatus(id: string): Promise<ShellJobStatus> {
@@ -2187,7 +2214,13 @@ export class Sandbox extends DurableObject<Env> {
               }
             : yield* this.probeJob(record);
 
-          const { stdout: _stdout, stderr: _stderr, ...summary } = status;
+          const {
+            stdout: _stdout,
+            stderr: _stderr,
+            stopSignalMatched: _confirmed,
+            ...summary
+          } = status;
+
           jobs.push(summary);
         }
 
@@ -2196,7 +2229,9 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  shellJobStop(id: string): Promise<ShellJobStatus | ReturnType<typeof guidance>> {
+  shellJobStop(
+    id: string,
+  ): Promise<(ShellJobStatus & { stopCommandExitCode?: number }) | ReturnType<typeof guidance>> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const key = `${JOB_RECORD_PREFIX}${id}`;
@@ -2209,11 +2244,22 @@ export class Sandbox extends DurableObject<Env> {
 
         const container = this.liveContainer();
 
-        if (record.outcome || !container) return yield* this.probeJob(record);
+        if (record.outcome || !container) {
+          const { stopSignalMatched: _, ...status } = yield* this.probeJob(record);
 
-        const stopping = { ...record, stopped: true };
-        yield* attempt("sandbox.job.record", () => this.ctx.storage.put(key, stopping));
-        yield* this.jobCommand(container, ["stop", `${SHELL_JOB_DIRECTORY}/${id}`]);
+          return status;
+        }
+
+        let stopping = yield* this.updateJobRecord(record, { stopped: true });
+
+        const requested = yield* this.jobCommand(container, [
+          "stop",
+          `${SHELL_JOB_DIRECTORY}/${id}`,
+        ]);
+
+        const delivered = requested.exitCode === 0 && requested.stdout.trim() === "stopping";
+
+        if (delivered) stopping = yield* this.updateJobRecord(stopping, { stopDelivered: true });
 
         let status = yield* this.probeJob(stopping);
 
@@ -2222,7 +2268,14 @@ export class Sandbox extends DurableObject<Env> {
           status = yield* this.probeJob(stopping);
         }
 
-        return status;
+        if (delivered) return status;
+
+        const { stopSignalMatched: _, ...notDelivered } = status;
+
+        return {
+          ...notDelivered,
+          ...(requested.exitCode !== 0 && { stopCommandExitCode: requested.exitCode }),
+        };
       }),
     );
   }

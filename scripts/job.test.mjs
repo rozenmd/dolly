@@ -142,12 +142,51 @@ test("stop ends the whole process group and records it as stopped", linux, async
     const outcome = status(directory);
     assert.equal(outcome.state, "exited");
     assert.equal(outcome.stopped, true);
+    assert.equal(outcome.stopSignalMatched, true);
     assert.equal(outcome.exitCode, 143);
   } finally {
     lines.close();
     child.kill("SIGTERM");
     descendants.filter(alive).forEach(killDescendant);
   }
+});
+
+test("a TERM-resistant job reports a matching stop signal after KILL", linux, async () => {
+  const directory = join(root, "kill-stopped");
+
+  const child = spawn("python3", ["-I", script, "run", directory, "60"], {
+    env: env("trap '' TERM; echo ready; exec sleep 100"),
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+
+  const exited = once(child, "exit");
+  const lines = createInterface({ input: child.stdout });
+
+  try {
+    assert.deepEqual(await once(lines, "line", { signal: AbortSignal.timeout(5000) }), ["ready"]);
+    const stop = spawnSync("python3", ["-I", script, "stop", directory], { encoding: "utf8" });
+    assert.equal(stop.stdout.trim(), "stopping");
+    await exited;
+    const outcome = status(directory);
+    assert.equal(outcome.exitCode, 137);
+    assert.equal(outcome.stopSignalMatched, true);
+  } finally {
+    lines.close();
+    child.kill("SIGTERM");
+  }
+});
+
+test("a late stop does not report a matching stop signal for a natural exit of 143", linux, () => {
+  const directory = join(root, "already-exited");
+
+  const result = spawnSync("python3", ["-I", script, "run", directory, "60"], {
+    env: env("exit 143"),
+  });
+
+  assert.equal(result.status, 143);
+  const stop = spawnSync("python3", ["-I", script, "stop", directory], { encoding: "utf8" });
+  assert.equal(stop.stdout.trim(), "not running");
+  assert.equal(status(directory).stopSignalMatched, undefined);
 });
 
 test("a command past its deadline is stopped and marked timed out", linux, () => {
@@ -160,6 +199,7 @@ test("a command past its deadline is stopped and marked timed out", linux, () =>
   });
 
   assert.equal(result.status, 143);
+  assert.equal(status(directory).stopSignalMatched, undefined);
   assert.deepEqual(
     (({ state, timedOut, stdout }) => ({ state, timedOut, stdout }))(status(directory)),
     { state: "exited", timedOut: true, stdout: "started\n" },

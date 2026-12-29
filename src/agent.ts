@@ -548,7 +548,7 @@ import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
 import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
 import { filesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
-import { resolveAttachments, storeImages, type PromptImage } from "./images";
+import { MissingRequiredImage, resolveAttachments, storeImages, type PromptImage } from "./images";
 import {
   buildSessionRow,
   driftFields,
@@ -2728,6 +2728,7 @@ export class Agent extends DurableObject<Env> {
   private factsSending = false;
   private factsPending = false;
   private reviewDeliveryWatch: TaskId<null> | undefined;
+  private readonly alarmInvocation = new AsyncLocalStorage<true>();
   private readonly instructionPhase = new AsyncLocalStorage<number>();
   private readonly instructionRefusals = new Map<number, PendingInstructionRefusal>();
   private readonly instructionTelemetry: Pick<Context["telemetry"], "startSpan"> = {
@@ -3040,6 +3041,9 @@ export class Agent extends DurableObject<Env> {
   );
 
   private readonly coordination = new Coordination(() => this.harness, {
+    hosting: this.role === "session" ? "homed" : "owner-hosted",
+    spawnInvocation: () => (this.alarmInvocation.getStore() ? "alarm" : "direct"),
+
     depth: (id) => this.spawnDepth(id),
 
     worker: (id) => this.spawnedWorker(id),
@@ -10854,14 +10858,30 @@ export class Agent extends DurableObject<Env> {
 
             return action === "status" ? sandbox.shellJobStatus(id) : sandbox.shellJobStop(id);
           }).pipe(
-            Effect.map((result) => ({
-              output: [
-                {
-                  type: "text" as const,
-                  text: serializeShellResult({ stdout: "", stderr: "", ...result }),
-                },
-              ],
-            })),
+            Effect.map((result): ToolExecutionResult => {
+              const { stopSignalMatched, stopCommandExitCode, ...visible } = {
+                stopSignalMatched: undefined,
+                stopCommandExitCode: undefined,
+                ...result,
+              };
+
+              const details: Record<string, boolean | number> = {};
+
+              if (stopSignalMatched === true) details.stopSignalMatched = true;
+
+              if (stopCommandExitCode !== undefined)
+                details.stopCommandExitCode = stopCommandExitCode;
+
+              return {
+                ...(Object.keys(details).length > 0 && { details }),
+                output: [
+                  {
+                    type: "text" as const,
+                    text: serializeShellResult({ stdout: "", stderr: "", ...visible }),
+                  },
+                ],
+              };
+            }),
           ),
         ),
     } satisfies ToolRegistration;
@@ -11014,14 +11034,39 @@ export class Agent extends DurableObject<Env> {
 
     const githubSchema = toolParameters(GitHubRequest);
 
+    const githubWrapper =
+      'Wrap all GitHub arguments in operation: {"operation":{"action":"list_pull_request_files","repository":"owner/repo","number":123}}. The only top-level key is operation';
+
+    const jobLogOffset = "offset is 1-based: use 1 for the first line, omit it for the tail";
+
     const githubTool = {
       name: "github",
       description:
+        `${githubWrapper}. ` +
         "Publish screenshot evidence with upload_screenshot: repository, open PR number, image (the r2:// reference returned in preview screenshot text), and caption (e.g. Before — desktop 1280×800). This copies that image to a PUBLIC R2 URL that expires after 30 days and returns image_url and markdown; it does not post anything to the PR. Put the images in the PR description: read_pull_request, then update_pull_request with the whole existing body plus a Screenshots section using the returned markdown. When a session changes visible UI in a public repository and has taken preview screenshots of it, publish them in that PR's description by default; for a private or internal repository (or unknown visibility), or other images, only when the user or repository guidance asks, since the URL is public. Inspect each image for secrets or private data first. Other conversation images remain private. " +
-        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. An explicitly reported symlink returns its path and target. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn, and symlink_indices, when present, gives zero-based indices in the current page of paths; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Use list_workflow_runs (repository, optional workflow file name or ID, branch, head_sha, event, page, per_page) to find GitHub Actions runs not attached to a pull request, such as a deploy after a merge. Pages default to 10 runs (max 25); next_page is null when there are no more. head_sha must be a full 40-character hex SHA. Pass its run ID to list_workflow_jobs, then a job ID to read_job_log. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere. A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Look at a pull request's images with list_pull_request_images (repository, number, page?): up to 4 pictures from the description, discussion comments, reviews and review threads, as images you can see, each with where it appeared, its alt text and its author's trusted flag; read_pull_request and list_pull_request_comments only count them. Never merges, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (read_pull_request and list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate comments or reviews. " +
+        "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. An explicitly reported symlink returns its path and target. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn, and symlink_indices, when present, gives zero-based indices in the current page of paths; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Use list_workflow_runs (repository, optional workflow file name or ID, branch, head_sha, event, page, per_page) to find GitHub Actions runs not attached to a pull request, such as a deploy after a merge. Pages default to 10 runs (max 25); next_page is null when there are no more. head_sha must be a full 40-character hex SHA. Pass its run ID to list_workflow_jobs, then a job ID to read_job_log. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere; " +
+        jobLogOffset +
+        ". A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Look at a pull request's images with list_pull_request_images (repository, number, page?): up to 4 pictures from the description, discussion comments, reviews and review threads, as images you can see, each with where it appeared, its alt text and its author's trusted flag; read_pull_request and list_pull_request_comments only count them. Never merges, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (read_pull_request and list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate comments or reviews. " +
         "close_pull_request (repository, number, comment?) closes an open PR Dolly opened; only the opening session, its parent or the Dolly chief may use it, never a read-only or automatic review session. An optional comment (at most 32,768 characters) is posted before closing; if posting fails, closing is not attempted. Closed and merged PRs are refused without commenting. " +
         `Public repositories: PR titles and bodies, reviews, comments, write_file content and commit messages are public. ${PUBLIC_WRITE_RULE} A write to a public repository that names a repository the App can reach that isn't public fails with names_private_repository: rewrite it and try again.`,
       parameters: githubSchema,
+      prepareArguments: (input) => {
+        if (!Predicate.hasProperty(input, "operation") || Object.keys(input).length !== 1)
+          throw new Error(githubWrapper);
+
+        const { operation } = input;
+
+        if (
+          Predicate.hasProperty(operation, "action") &&
+          operation.action === "read_job_log" &&
+          Predicate.hasProperty(operation, "offset") &&
+          Schema.is(Schema.Number)(operation.offset) &&
+          operation.offset <= 0
+        )
+          throw new Error(jobLogOffset);
+
+        return input;
+      },
       replay: "unsafe",
       executionMode: "sequential",
       execute: (input: typeof GitHubRequest.Type, api, context) =>
@@ -11807,20 +11852,35 @@ export class Agent extends DurableObject<Env> {
                 ? await this.prepareUnscopedTaskRequest(id, request.messages, context)
                 : request.messages;
 
-              const resolved = await resolveAttachments(
-                this.env.SCREENSHOTS,
-                repairToolDeclarations(input),
-                { signal: context.abortSignal },
-              ).catch(() => undefined);
+              const repaired = repairToolDeclarations(input);
+              let currentImages: Promise<Set<Message>> | undefined;
+
+              const resolved = await resolveAttachments(this.env.SCREENSHOTS, repaired, {
+                signal: context.abortSignal,
+                isCurrentImage: async (message) => {
+                  currentImages ??= this.currentImageMessages(id, api.taskId, repaired, context);
+
+                  return (await currentImages).has(message);
+                },
+              }).catch((error) => {
+                context.abortSignal?.throwIfAborted();
+
+                if (error instanceof Error && error.name === "AbortError") throw error;
+
+                return {
+                  error:
+                    error instanceof MissingRequiredImage
+                      ? error.source === "toolResult"
+                        ? "A tool screenshot is no longer available. No model request was made. Run the tool again."
+                        : "An image attached to this prompt is no longer available. No model request was made. Attach the image again or remove it."
+                      : "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
+                };
+              });
 
               context.abortSignal?.throwIfAborted();
 
-              if (resolved === undefined)
-                return {
-                  messages: this.instructionRequests.refuse(
-                    "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
-                  ),
-                };
+              if ("error" in resolved)
+                return { messages: this.instructionRequests.refuse(resolved.error) };
 
               return {
                 messages: unscoped
@@ -11828,7 +11888,11 @@ export class Agent extends DurableObject<Env> {
                   : this.instructionRequests.allow(resolved, request.fullPrompt),
               };
             } catch (error) {
-              if (context.abortSignal?.aborted && error === context.abortSignal.reason) throw error;
+              if (
+                (context.abortSignal?.aborted && error === context.abortSignal.reason) ||
+                (error instanceof Error && error.name === "AbortError")
+              )
+                throw error;
 
               const detail = error instanceof Error ? error.message : INSTRUCTIONS_UNAVAILABLE;
 
@@ -13305,6 +13369,10 @@ export class Agent extends DurableObject<Env> {
     );
   });
 
+  private inAlarm<T>(run: () => T): T {
+    return this.alarmInvocation.run(true, () => this.rows.scope("alarm", run));
+  }
+
   override alarm(info?: AlarmInvocationInfo) {
     const firedAt = info?.scheduledTime ?? this.armedAt;
 
@@ -13333,7 +13401,7 @@ export class Agent extends DurableObject<Env> {
     this.alarmDispatchAt = dispatchAt;
     let lateRepairPending = lateScheduledRepair !== undefined;
 
-    const work = this.rows.scope("alarm", () =>
+    const work = this.inAlarm(() =>
       Effect.runPromise(
         Effect.gen({ self: this }, function* () {
           yield* this.arm({ ...this.harness.wake(), active: true });
@@ -22380,6 +22448,88 @@ export class Agent extends DurableObject<Env> {
       chief,
       chief || metadata?.orchestrator ? scopeKeyForAddress(String(target)) : undefined,
     );
+  }
+
+  private async currentImageMessages(
+    id: ConversationId,
+    task: TaskId,
+    messages: readonly Message[],
+    context: Context,
+  ) {
+    const { first, inputs } = await this.harness.commit(async (tx) => {
+      const run = (await tx.doc(LiveDoc, id)).run;
+
+      if (run?.taskId !== task) throw new Error("Attachment run is no longer active");
+
+      const inputs = new Set<EntryId>();
+
+      for (const submissionId of run.inputs) {
+        const submission = await tx.submission(submissionId);
+
+        if (submission?.status !== "placed") throw new Error("Attachment input is unavailable");
+
+        if (submission.type === "input") inputs.add(submission.entry);
+      }
+
+      return { first: run.first, inputs };
+    }, context);
+
+    const current = new Set<Message>();
+    const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
+
+    const unseenTools = new Set<Message>(
+      messages.slice(lastAssistant + 1).filter((message) => message.role === "toolResult"),
+    );
+
+    if (first === undefined) for (const message of unseenTools) current.add(message);
+
+    const imageMessages = (items: readonly Message[]) =>
+      items.filter(
+        (message) =>
+          (message.role === "user" || message.role === "toolResult") &&
+          !Predicate.isString(message.content) &&
+          message.content.some((block) => block.type === "image" && block.data.startsWith("r2://")),
+      );
+
+    const requested = imageMessages(messages);
+
+    if (
+      !requested.some((message) =>
+        message.role === "user" ? inputs.size > 0 : first !== undefined && unseenTools.has(message),
+      )
+    )
+      return current;
+    const conversation = await this.harness.conversation(id, context);
+
+    if (conversation === undefined) throw new Error("Attachment conversation is unavailable");
+    const view = await conversation.context(context);
+    const visible = imageMessages(view.messages);
+
+    if (visible.length !== requested.length) throw new Error("Attachment context changed");
+
+    const entries = new Map<Message, EntryId>();
+
+    for (const [index, group] of view.contributions.entries())
+      for (const message of group) entries.set(message, view.entries[index].id);
+
+    for (const [index, message] of visible.entries()) {
+      const input = requested[index];
+
+      if (JSON.stringify(message) !== JSON.stringify(input))
+        throw new Error("Attachment context changed");
+      const entry = entries.get(message);
+
+      if (entry === undefined) throw new Error("Attachment source is unavailable");
+
+      if (
+        message.role === "user"
+          ? inputs.has(entry)
+          : unseenTools.has(input) && (first === undefined || entry >= first)
+      )
+        current.add(input);
+    }
+
+    return current;
   }
 
   private async requestInstructionAudience(id: ConversationId, task: TaskId, context: Context) {
