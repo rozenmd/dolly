@@ -10,7 +10,10 @@ export function isDurableObjectStorageReset(message: string): boolean {
   );
 }
 
-export async function retryDeliveryRpc<T>(call: () => Promise<T>, signal?: AbortSignal) {
+export async function retryDeliveryRpc<T extends { ok: boolean }>(
+  call: () => Promise<T>,
+  signal?: AbortSignal,
+) {
   const unconfirmed = { ok: false as const, error: DELIVERY_UNCONFIRMED };
   const deadline = Date.now() + BUDGET_MS;
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -32,13 +35,19 @@ export async function retryDeliveryRpc<T>(call: () => Promise<T>, signal?: Abort
       if (Date.now() >= deadline) return unconfirmed;
 
       try {
-        return await Promise.race([Promise.resolve().then(call), stopped]);
+        const result = await Promise.race([Promise.resolve().then(call), stopped]);
+
+        return attempt > 0 && !result.ok ? unconfirmed : result;
       } catch (error) {
         signal?.throwIfAborted();
 
         const message = error instanceof Error ? error.message : String(error);
 
-        if (!isDurableObjectStorageReset(message)) throw error;
+        if (!isDurableObjectStorageReset(message)) {
+          if (attempt > 0) return unconfirmed;
+
+          throw error;
+        }
 
         if (attempt + 1 === ATTEMPTS) return unconfirmed;
 
