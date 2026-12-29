@@ -160,21 +160,35 @@ export type InstructionReadDiagnostics = {
   elapsedMs: number;
 };
 
-const instructionStorageKey =
-  /v1(?:\/|%2f)[\w-]+(?:\/|%2f)(?:AGENTS|CREW|NOTES)(?:\/|%2f)(?:head[\w-]*|rev(?:\/|%2f)[\w-]+)/gi;
+const instructionStorageKey = /v1\/[\w-]+\/(?:AGENTS|CREW|NOTES)\/(?:head[\w-]*|rev\/[\w-]+)/gi;
 
 const instructionErrorName = /^[A-Za-z][A-Za-z0-9_]{0,63}(?![\s\S])/;
 
 function decodeReadErrorMessage(text: string) {
-  try {
-    return decodeURIComponent(text);
-  } catch {
-    return text;
+  let decoded = text;
+
+  for (let round = 0; round < 3; round++) {
+    const next = decoded.replace(/(?:%[\da-f]{2})+/gi, (escapes) => {
+      try {
+        return decodeURIComponent(escapes);
+      } catch {
+        return escapes;
+      }
+    });
+
+    if (next === decoded) break;
+    decoded = next;
   }
+
+  return decoded;
 }
 
 function redactReadErrorMessage(text: string) {
-  const safe = decodeReadErrorMessage(text)
+  const decoded = decodeReadErrorMessage(text);
+
+  if (/%[\da-f]{2}/i.test(decoded)) return "[redacted encoded text]";
+
+  const safe = decoded
     .replace(/[[{][\s\S]*/, "[redacted payload]")
     .replaceAll("\\/", "/")
     .replace(instructionStorageKey, "[redacted instruction key]")

@@ -500,6 +500,12 @@ it.each([
   ['Read failed ["fixture payload"] more text', "Read failed [redacted payload]"],
   ["read %76%31%2Flocal-42%2FAGENTS%2Fhead", "read [redacted instruction key]"],
   ["read v1%2Flocal%2D42%2FAGENTS%2Fhead", "read [redacted instruction key]"],
+  ["read 100% v1%2Flocal%2D42%2FAGENTS%2Fhead", "read 100% [redacted instruction key]"],
+  ["read v1%252Flocal%252D42%252FAGENTS%252Fhead", "read [redacted instruction key]"],
+  ["read v1%25252Flocal%25252D42%25252FAGENTS%25252Fhead", "read [redacted instruction key]"],
+  ["read v1%2525252Flocal%2525252D42%2525252FAGENTS%2525252Fhead", "[redacted encoded text]"],
+  ["read %FF v1%2Flocal%2D42%2FAGENTS%2Fhead", "[redacted encoded text]"],
+  ["disk 100% full", "disk 100% full"],
   ["read v1/object-abcdefghijklmnop/AGENTS/headSuffix", "read [redacted instruction key]"],
   ["read 100% v1/local-42/NOTES/rev/fixture-revision", "read 100% [redacted instruction key]"],
   [
