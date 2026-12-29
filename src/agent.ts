@@ -537,7 +537,12 @@ import {
   MCP_UNAVAILABLE_PROMPT,
 } from "./mcp";
 import { attempt, rpc, OperationError, toolError } from "./operations";
-import { isDurableObjectStorageReset, retryDeliveryRpc } from "./delivery-retry";
+import {
+  deliveryAttempt,
+  durableObjectStorageReset,
+  rethrowDeliveryError,
+  retryDeliveryRpc,
+} from "./delivery-retry";
 import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
 import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
@@ -3086,13 +3091,18 @@ export class Agent extends DurableObject<Env> {
         whenBusy?: "steer" | "followUp";
         automated?: true;
       }) =>
-        this.env.AGENT.getByName("owner").deliverFrom(this.callerName(), input.to, {
-          requestId: input.requestId,
-          content: input.content,
-          ...(input.resumeTask !== undefined && { resumeTask: input.resumeTask }),
-          ...(input.whenBusy !== undefined && { whenBusy: input.whenBusy }),
-          ...(input.automated === true && { automated: true as const }),
-        }),
+        this.env.AGENT.getByName("owner").deliverFrom(
+          this.callerName(),
+          input.to,
+          {
+            requestId: input.requestId,
+            content: input.content,
+            ...(input.resumeTask !== undefined && { resumeTask: input.resumeTask }),
+            ...(input.whenBusy !== undefined && { whenBusy: input.whenBusy }),
+            ...(input.automated === true && { automated: true as const }),
+          },
+          true,
+        ),
     }),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
@@ -4651,11 +4661,14 @@ export class Agent extends DurableObject<Env> {
     return {
       to: parent,
       send: async (input) =>
-        this.env.AGENT.getByName("owner").childReport({
-          childPublicId: adopted.publicId,
-          requestId: input.deliveryId,
-          message: input.message,
-        }),
+        this.env.AGENT.getByName("owner").childReport(
+          {
+            childPublicId: adopted.publicId,
+            requestId: input.deliveryId,
+            message: input.message,
+          },
+          true,
+        ),
     };
   }
 
@@ -6655,6 +6668,7 @@ export class Agent extends DurableObject<Env> {
       automated?: true;
     },
     signal?: AbortSignal,
+    senderRetries = false,
   ): Promise<DeliverAnswer> {
     const deliver = async () => {
       if (this.role === "session")
@@ -6662,6 +6676,7 @@ export class Agent extends DurableObject<Env> {
           this.callerName(),
           publicId,
           message,
+          true,
         );
 
       this.ownerOnly();
@@ -6677,7 +6692,9 @@ export class Agent extends DurableObject<Env> {
       return stub.deliver(message);
     };
 
-    return message.automated === true ? deliver() : retryDeliveryRpc(deliver, signal);
+    return senderRetries || message.automated === true
+      ? deliver()
+      : retryDeliveryRpc(deliver, signal);
   }
 
   private async remoteStatus(
@@ -6735,19 +6752,21 @@ export class Agent extends DurableObject<Env> {
       whenBusy?: "steer" | "followUp";
       automated?: true;
     },
+    senderRetries = false,
   ): Promise<DeliverAnswer> {
     this.ownerOnly();
 
     if (!(await this.childOfParent(parentPublicId, publicId)))
       return { ok: false, error: `\`${publicId}\` was not spawned by \`${parentPublicId}\`.` };
 
-    return this.deliverToRemote(publicId, message);
+    return this.deliverToRemote(publicId, message, undefined, senderRetries);
   }
 
   async deliverFrom(
     fromPublicId: string,
     toId: string,
     message: DeliverFromInput,
+    senderRetries = false,
   ): Promise<DeliverFromAnswer> {
     this.ownerOnly();
 
@@ -6782,10 +6801,10 @@ export class Agent extends DurableObject<Env> {
       };
 
     if (target !== undefined)
-      return await this.deliverLocallyTo(target, String(toId), {
+      return this.deliverLocallyTo(target, String(toId), {
         ...decoded,
         resumeTask: edges.child ? decoded.resumeTask : undefined,
-      });
+      }).catch(rethrowDeliveryError);
 
     const publicId = parsePublicId(to);
 
@@ -6815,7 +6834,9 @@ export class Agent extends DurableObject<Env> {
       });
 
     const answered =
-      decoded.automated === true ? await deliver() : await retryDeliveryRpc<DeliverAnswer>(deliver);
+      senderRetries || decoded.automated === true
+        ? await deliver()
+        : await retryDeliveryRpc<DeliverAnswer>(deliver);
 
     const answer = Option.getOrUndefined(
       Schema.decodeUnknownOption(DeliverFromTargetAnswer)(answered),
@@ -6864,7 +6885,9 @@ export class Agent extends DurableObject<Env> {
 
       if (refused) return { ok: false, error: refused };
     } catch (error) {
-      if (isDurableObjectStorageReset(exceptionDetails(error).message)) throw error;
+      const reset = durableObjectStorageReset(error instanceof Error ? error : undefined);
+
+      if (reset) throw reset;
 
       return { ok: false, error: messageNotTaken(toId) };
     }
@@ -7120,11 +7143,14 @@ export class Agent extends DurableObject<Env> {
     return this.childOfParent(parentPublicId, childPublicId);
   }
 
-  async childReport(input: {
-    childPublicId: string;
-    requestId: string;
-    message: string;
-  }): Promise<ReportAnswer> {
+  async childReport(
+    input: {
+      childPublicId: string;
+      requestId: string;
+      message: string;
+    },
+    senderRetries = false,
+  ): Promise<ReportAnswer> {
     this.ownerOnly();
 
     if (!input.message.trim())
@@ -7150,15 +7176,17 @@ export class Agent extends DurableObject<Env> {
 
     const remoteParent = await this.remoteParentName(parentPublicId);
 
-    if (remoteParent !== undefined)
-      return retryDeliveryRpc<ReportAnswer>(() =>
+    if (remoteParent !== undefined) {
+      const submit = () =>
         this.env.AGENT.getByName(sessionObjectName(remoteParent)).submitChildReport({
           childPublicId: input.childPublicId,
           requestId: input.requestId,
           message: input.message,
           evidence,
-        }),
-      );
+        });
+
+      return senderRetries ? submit() : retryDeliveryRpc<ReportAnswer>(submit);
+    }
 
     const parent = Option.getOrUndefined(
       await Effect.runPromise(this.conversation(parentPublicId)),
@@ -7175,7 +7203,7 @@ export class Agent extends DurableObject<Env> {
       requestId: input.requestId,
       message: input.message,
       evidence,
-    });
+    }).catch(rethrowDeliveryError);
   }
 
   private async writeChildReport(
@@ -7264,7 +7292,7 @@ export class Agent extends DurableObject<Env> {
     if (!(await this.spawnedByThis(decoded.childPublicId)))
       return { ok: false as const, error: "That session is not one this one spawned." };
 
-    return this.writeChildReport(conversation, decoded);
+    return this.writeChildReport(conversation, decoded).catch(rethrowDeliveryError);
   }
 
   async submitChildRunFailed(input: ChildRunFailedNotice): Promise<RunFailedAnswer> {
@@ -8312,7 +8340,9 @@ export class Agent extends DurableObject<Env> {
 
       return model === undefined ? undefined : modelUnavailable(model, connected, goModels);
     } catch (error) {
-      if (isDurableObjectStorageReset(exceptionDetails(error).message)) throw error;
+      const reset = durableObjectStorageReset(error instanceof Error ? error : undefined);
+
+      if (reset) throw reset;
 
       return messageNotTaken(publicId);
     }
@@ -8362,7 +8392,7 @@ export class Agent extends DurableObject<Env> {
             };
         }
 
-        const conversation = yield* attempt("session.deliver.open", () =>
+        const conversation = yield* deliveryAttempt("session.deliver.open", () =>
           this.harness.conversation(adopted.conversation, BACKGROUND_CONTEXT),
         );
 
@@ -8380,9 +8410,11 @@ export class Agent extends DurableObject<Env> {
           if (unavailable) return { ok: false as const, error: unavailable };
         }
 
-        yield* Effect.promise(() => this.prepareWorkerResume(adopted.conversation));
+        yield* Effect.promise(() =>
+          this.prepareWorkerResume(adopted.conversation).catch(rethrowDeliveryError),
+        );
 
-        const status = yield* attempt("session.deliver.submit", () =>
+        const status = yield* deliveryAttempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
             const receipt =
               input.receipt === true

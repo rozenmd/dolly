@@ -1,14 +1,37 @@
+import * as Predicate from "effect/Predicate";
+import { attempt } from "./operations";
+
 export const DELIVERY_UNCONFIRMED = "Delivery is UNKNOWN";
 
 const ATTEMPTS = 3;
 const BUDGET_MS = 3_000;
 const BACKOFF_MS = 50;
 
-export function isDurableObjectStorageReset(message: string): boolean {
-  return /^(?:remote exception: )*Durable Object storage operation exceeded timeout which caused object to be reset\.?$/i.test(
-    message,
-  );
+export function durableObjectStorageReset(error: Error | string | undefined): Error | undefined {
+  const reset =
+    /^(?:remote exception: )*Durable Object storage operation exceeded timeout which caused object to be reset\.?$/i;
+
+  let cause: unknown = error;
+
+  for (let depth = 0; depth < 8; depth++) {
+    if (Predicate.isString(cause)) return reset.test(cause) ? new Error(cause) : undefined;
+
+    if (!(cause instanceof Error)) return undefined;
+
+    if (reset.test(cause.message)) return cause;
+
+    cause = cause.cause;
+  }
+
+  return undefined;
 }
+
+export function rethrowDeliveryError(error: Error): never {
+  throw durableObjectStorageReset(error) ?? error;
+}
+
+export const deliveryAttempt = <T>(operation: string, call: () => Promise<T>) =>
+  attempt(operation, () => Promise.resolve().then(call).catch(rethrowDeliveryError));
 
 export async function retryDeliveryRpc<T extends { ok: boolean }>(
   call: () => Promise<T>,
@@ -35,15 +58,22 @@ export async function retryDeliveryRpc<T extends { ok: boolean }>(
       if (Date.now() >= deadline) return unconfirmed;
 
       try {
-        const result = await Promise.race([Promise.resolve().then(call), stopped]);
+        const result = await Promise.race([
+          Promise.resolve().then(() => {
+            signal?.throwIfAborted();
+
+            return call();
+          }),
+          stopped,
+        ]);
 
         return attempt > 0 && !result.ok ? unconfirmed : result;
       } catch (error) {
         signal?.throwIfAborted();
 
-        const message = error instanceof Error ? error.message : String(error);
+        const cause = error instanceof Error || Predicate.isString(error) ? error : undefined;
 
-        if (!isDurableObjectStorageReset(message)) {
+        if (!durableObjectStorageReset(cause)) {
           if (attempt > 0) return unconfirmed;
 
           throw error;

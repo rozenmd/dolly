@@ -47,7 +47,8 @@ import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabiliti
 import { attempt } from "./operations";
 import {
   DELIVERY_UNCONFIRMED,
-  isDurableObjectStorageReset,
+  durableObjectStorageReset,
+  deliveryAttempt,
   retryDeliveryRpc,
 } from "./delivery-retry";
 import { redact } from "./diagnostics";
@@ -1701,7 +1702,19 @@ export class Coordination {
             }),
           signal,
         ),
-      ).pipe(Effect.catch(() => Effect.succeed({ ok: false as const, error: reached.error })));
+      ).pipe(
+        Effect.catch(({ message }) =>
+          Effect.succeed({
+            ok: false as const,
+            error:
+              /^(?:remote exception: )*The RPC receiver does not implement the method "deliverFrom"\.$/.test(
+                message,
+              )
+                ? reached.error
+                : message,
+          }),
+        ),
+      );
 
       if (!delivered.ok) return delivered;
 
@@ -1778,7 +1791,7 @@ export class Coordination {
         ).pipe(Effect.catch(() => Effect.succeed(undefined)))
       : undefined;
 
-    const status = yield* attempt("target.deliver", () =>
+    const status = yield* deliveryAttempt("target.deliver", () =>
       conversation.commit(async (tx) => {
         const busy = await workingIn(tx, subtree);
 
@@ -1811,7 +1824,7 @@ export class Coordination {
       }, context),
     ).pipe(
       Effect.catch((error) =>
-        isDurableObjectStorageReset(error.message) ? Effect.succeed(undefined) : Effect.fail(error),
+        durableObjectStorageReset(error) ? Effect.succeed(undefined) : Effect.fail(error),
       ),
     );
 
