@@ -135,7 +135,7 @@ it("sends Claude every tool's arguments as root properties", async () => {
   expect(byName.github?.description).toContain("list_workflow_runs");
 
   expect(byName.preview?.description).toContain(
-    "A cookie written by page script with Secure is dropped on the HTTP preview origin, so set it from the server or omit Secure in development.",
+    "Script-set Secure cookies are dropped on the preview's HTTP origin; set them with Set-Cookie or use a plain dev cookie.",
   );
   expect(byName.shell?.description).toContain(
     "connect to ws://browser.workspace/devtools/browser?port=PORT and browse http://sandbox.workspace (no port in the URL)",

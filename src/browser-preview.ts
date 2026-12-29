@@ -552,6 +552,7 @@ export async function capturePreview(
   input: ScreenshotRequest,
   networkHosts: string[] = [],
   sockets?: PreviewSockets,
+  signal?: AbortSignal,
 ) {
   const allowedDomains = [...networkHosts];
 
@@ -569,6 +570,7 @@ export async function capturePreview(
     }));
 
     try {
+      if (attempt > 0) signal?.throwIfAborted();
       target = await env.BROWSER.devtools.newTarget(sessionId, "about:blank");
       break;
     } catch (error) {
@@ -582,6 +584,7 @@ export async function capturePreview(
         !/^Failed to create new tab: 410(?:\s|$)/.test(error.message)
       )
         throw error;
+      signal?.throwIfAborted();
     }
   }
 
