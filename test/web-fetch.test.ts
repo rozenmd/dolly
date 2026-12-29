@@ -3,12 +3,12 @@ import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudfl
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { WebPages } from "../src/web-fetch";
+import { CACHE_TTL_MS, WebPages } from "../src/web-fetch";
 import { headers, signIn } from "./session";
 
 const token = `sk-ant-oat01-${"w".repeat(64)}`;
 
-type ClaudeRequest = { tools?: { name: string }[]; messages: unknown[] };
+type ClaudeRequest = { tools?: { name: string; description?: string }[]; messages: unknown[] };
 
 function claude(block: { text: string } | { tool: string; input: object; id: string }) {
   const content =
@@ -111,7 +111,7 @@ it("lets a session fetch a page as bounded text and search the rest by handle", 
   const siteRequests: Request[] = [];
   let turns = 0;
   let handle = "";
-  let offered: string[] = [];
+  let description: string | undefined;
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const request = new Request(input, init);
@@ -139,7 +139,7 @@ it("lets a session fetch a page as bounded text and search the rest by handle", 
     turns++;
 
     if (turns === 1) {
-      offered = body.tools?.map((tool) => tool.name) ?? [];
+      description = body.tools?.find((tool) => tool.name === "web_fetch")?.description;
 
       return claude({
         tool: "web_fetch",
@@ -190,7 +190,7 @@ it("lets a session fetch a page as bounded text and search the rest by handle", 
   expect(sent.status).toBe(202);
   await expect.poll(() => toolTurns.length, { timeout: 15_000 }).toBe(2);
 
-  expect(offered).toContain("web_fetch");
+  expect(description).toContain(`up to ${CACHE_TTL_MS / (60 * 60 * 1000)} hours`);
 
   const fetched = lastToolResult(toolTurns[0]!);
   expect(fetched).toContain("title: AI code review & you");
@@ -279,7 +279,7 @@ it("refuses private destinations on every hop, stored secrets in URLs and binary
   ]);
 });
 
-it("keeps pages per conversation for an hour and reads them by offset", async () => {
+it("keeps pages per conversation until four hours after fetch, without extending expiry on reads or cache hits", async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(
     async () =>
       new Response("a".repeat(5_000) + "TAIL", { headers: { "content-type": "text/plain" } }),
@@ -298,9 +298,93 @@ it("keeps pages per conversation for an hour and reads them by offset", async ()
     });
 
     expect(() => pages.read("c2", page.handle, {})).toThrow("No fetched page");
+    now += 4 * 60 * 60 * 1000 - 1;
+    expect(pages.read("c1", page.handle, { offset: 5000 }).text).toBe("TAIL");
     expect((await pages.fetch("c1", "https://example.com/notes.txt", {}, [])).cached).toBe(true);
 
-    now += 60 * 60 * 1000 + 1;
+    now++;
     expect(() => pages.read("c1", page.handle, {})).toThrow("expired");
+    now++;
+    expect(() => pages.read("c1", page.handle, {})).toThrow("expired");
+  });
+});
+
+it("caps the store at 64 pages across conversations and gives refetch guidance for evicted or unknown handles", async () => {
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(
+      async () => new Response("notes", { headers: { "content-type": "text/plain" } }),
+    );
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    let now = 1_000_000;
+    const pages = new WebPages(state.storage.sql, () => now++);
+    const first = await pages.fetch("first", "https://example.com/0", { mode: "raw" }, []);
+    const second = await pages.fetch("next", "https://example.com/1", {}, []);
+
+    for (let i = 2; i < 64; i++) await pages.fetch("next", `https://example.com/${i}`, {}, []);
+
+    expect(pages.read("first", first.handle, {}).text).toBe("notes");
+    await pages.fetch("next", "https://example.com/64", {}, []);
+    expect(pages.read("next", second.handle, {}).text).toBe("notes");
+
+    for (const handle of [first.handle, "unknown"]) {
+      expect(() => pages.read("first", handle, {})).toThrow(
+        `No fetched page for handle ${handle} in this conversation: the page may have expired (kept for up to 4 hours) or been evicted by newer fetches. Fetch the original URL again using the same mode.`,
+      );
+    }
+  });
+
+  expect(fetch).toHaveBeenCalledTimes(65);
+});
+
+it("refreshes an unexpired page explicitly while reusing its handle, URL and mode", async () => {
+  let version = 0;
+
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(
+      async () =>
+        new Response(`<p>version ${++version}</p>`, { headers: { "content-type": "text/html" } }),
+    );
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const pages = new WebPages(state.storage.sql);
+    const url = "https://example.com/revisions";
+    const raw = { mode: "raw" } as const;
+    const first = await pages.fetch("test", url, raw, []);
+
+    expect(first.head).toBe("<p>version 1</p>");
+    expect(await pages.fetch("test", url, raw, [])).toMatchObject({
+      handle: first.handle,
+      cached: true,
+    });
+    expect(await pages.fetch("test", url, { ...raw, refresh: true }, [])).toMatchObject({
+      handle: first.handle,
+      head: "<p>version 2</p>",
+      cached: false,
+    });
+    expect(pages.read("test", first.handle, {}).text).toBe("<p>version 2</p>");
+    expect((await pages.fetch("test", url, {}, [])).head).toBe("version 3");
+  });
+
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("refuses PDF content types specifically in text and raw modes", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(
+    async () =>
+      new Response("%PDF-1.7", { headers: { "content-type": "Application/PDF; version=1.7" } }),
+  );
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const pages = new WebPages(state.storage.sql);
+
+    for (const mode of ["text", "raw"] as const)
+      await expect(
+        pages.fetch("test", "https://example.com/document", { mode }, []),
+      ).rejects.toThrow(
+        "PDFs can't be read by web_fetch. Look for an HTML or text version of the document, or ask the owner to attach the PDF.",
+      );
   });
 });

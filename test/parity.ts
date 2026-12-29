@@ -787,11 +787,11 @@ export function answer(text: string): Response {
   });
 }
 
-export function toolCall(name: string, args: ToolArguments): Response {
+export function toolCall(name: string, args: ToolArguments, id = name): Response {
   return stream({
     type: "function_call",
-    id: `fc_${name}`,
-    call_id: `call_${name}`,
+    id: `fc_${id}`,
+    call_id: `call_${id}`,
     name,
     arguments: JSON.stringify(args),
   });
