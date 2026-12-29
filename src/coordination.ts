@@ -609,6 +609,7 @@ type RemoteSpawn = {
   digest: string;
   now: number;
   requestedModel: string | undefined;
+  toolRefusal: string | undefined;
   ownerSpawn?: true;
   parentWorkspace: WorkspaceState | undefined;
 
@@ -774,6 +775,8 @@ export function isWorkerChoiceField(field: string) {
   );
 }
 
+export const MAX_SPAWN_MODEL_ID_LENGTH = 100;
+
 const SPAWN_MODEL_GUIDANCE =
   "Use the optional model only when the owner asked for a specific model for this task; otherwise leave it out to use this session's Workers model, or this session's own model if unset. Use an exact model id: unknown or unavailable ids are refused with the accepted list. Thinking effort, speed and auto-fallback remain the owner's settings.";
 
@@ -809,7 +812,12 @@ const SPAWN_TASK_PARAMETERS = obj({
         "'code' (default) can edit files and open PRs; 'ask' is read-only; 'scratch' has no repository.",
     }),
   ),
-  model: opt(str({ description: "Exact model id for this task, only when the owner asked." })),
+  model: opt(
+    str({
+      maxLength: MAX_SPAWN_MODEL_ID_LENGTH,
+      description: "Exact model id for this task, only when the owner asked.",
+    }),
+  ),
   issue: opt(
     str({
       maxLength: 32,
@@ -839,9 +847,21 @@ export function refuseWorkerChoices<Args>(parameters: JsonSchema<Args>) {
         `spawn_task refused: it doesn't take ${named.join(", ")}. ${SPAWN_MODEL_GUIDANCE} No task was created: spawn again without ${named.join(", ")}.`,
       );
 
+    const model = Predicate.isObject(args) && "model" in args ? args.model : undefined;
+
+    if (Predicate.isString(model) && model.length > MAX_SPAWN_MODEL_ID_LENGTH)
+      throw new Error(
+        `spawn_task refused: model ids must be at most ${MAX_SPAWN_MODEL_ID_LENGTH} characters.`,
+      );
+
+    const prepared =
+      model !== undefined && !Predicate.isString(model)
+        ? { ...args, model: model === null ? undefined : "" }
+        : args;
+
     // SAFETY: the arguments are not validated yet, as the model sent them. Pi validates them against
     // `parameters` before execute() sees them.
-    return args as Args;
+    return prepared as Args;
   };
 }
 
@@ -1124,14 +1144,21 @@ export class Coordination {
     const requestedModel = owner.model ?? toolModel;
     const unavailable = this.deps.modelUnavailable;
 
-    if (toolModel !== undefined) {
-      const refused = unavailable
-        ? yield* attempt("child.model", () => unavailable(toolModel, true))
-        : "Model availability could not be checked. Accepted model ids: none.";
+    const toolModelError =
+      toolModel === undefined
+        ? undefined
+        : unavailable
+          ? yield* attempt("child.model", () => unavailable(toolModel, true))
+          : "Model availability could not be checked. Accepted model ids: none.";
 
-      if (refused)
-        return { ok: false, error: `spawn_task refused: ${refused}` } satisfies SpawnResult;
-    }
+    const modelRefusal =
+      toolModelError === undefined ? undefined : `spawn_task refused: ${toolModelError}`;
+
+    if (toolModel !== undefined && !Schema.is(SessionModel)(toolModel))
+      return {
+        ok: false,
+        error: modelRefusal ?? "spawn_task refused: expected an exact model id.",
+      } satisfies SpawnResult;
 
     const mode = input.mode ?? "code";
     const branch = input.branch?.trim();
@@ -1157,6 +1184,10 @@ export class Coordination {
 
     if (requestedModel === undefined && worker.error !== undefined)
       return { ok: false, error: worker.error } satisfies SpawnResult;
+
+    const toolRefusal =
+      modelRefusal ??
+      (toolModel !== undefined && worker.model === undefined ? worker.error : undefined);
 
     const readOwn = this.deps.ownSettings;
 
@@ -1185,7 +1216,7 @@ export class Coordination {
     const readDefaultEffort = this.deps.defaultThinkingLevel;
 
     const thinkingLevel =
-      toolModel !== undefined && resolved.thinkingLevel === undefined
+      toolModel !== undefined && toolRefusal === undefined && resolved.thinkingLevel === undefined
         ? normalizeEffort(
             model,
             (readDefaultEffort
@@ -1223,7 +1254,7 @@ export class Coordination {
     };
 
     const refused =
-      unavailable && toolModel === undefined
+      unavailable && !(toolModel !== undefined && model === toolModel)
         ? yield* attempt("child.model", () => unavailable(model))
         : undefined;
 
@@ -1310,6 +1341,7 @@ export class Coordination {
         digest,
         now,
         requestedModel,
+        toolRefusal,
         ownerSpawn: owner.explicit,
         parentWorkspace,
         childTitle,
@@ -1343,6 +1375,8 @@ export class Coordination {
               }
             : { ok: false, error: "requestId already used with different content or model" };
         }
+
+        if (toolRefusal !== undefined) return { ok: false, error: toolRefusal };
 
         const depth = await depthOf(tx, parent);
 
@@ -1465,6 +1499,7 @@ export class Coordination {
       digest,
       now,
       requestedModel,
+      toolRefusal,
       ownerSpawn,
       parentWorkspace,
       childTitle,
@@ -1492,6 +1527,8 @@ export class Coordination {
             (requestedModel === undefined || existing.model === model)
             ? { state: "recorded", existing: { ...existing } }
             : { state: "refused", error: "requestId already used with different content or model" };
+
+        if (toolRefusal !== undefined) return { state: "refused", error: toolRefusal };
 
         const depth = recordedDepth ?? (await depthOf(tx, parent));
 
@@ -2500,7 +2537,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout, or a repo other than yours. An isolated code checkout starts from the pushed branch if it exists on origin, otherwise from your base ref (or the other repo's default ref). Use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). ${SPAWN_MODEL_GUIDANCE}`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout, or a repo other than yours. An isolated code checkout starts from the pushed branch if it exists on origin, otherwise from your base ref (or the other repo's default ref). Use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). ${SPAWN_MODEL_GUIDANCE} Calls naming thinkingLevel, effort, speed or autoFallback are refused without creating a task. Effort and speed come from the owner’s Workers settings; unset values come from this session’s own settings if it is a worker, or the owner’s default effort and standard speed otherwise. Naming model pins the child’s model and opts it out of all later changes to this session’s Workers settings. A spawned worker’s own children use its Workers model or its current model if unset.`,
         parameters: SPAWN_TASK_PARAMETERS,
         prepareArguments: refuseWorkerChoices(SPAWN_TASK_PARAMETERS),
         replay: "safe",

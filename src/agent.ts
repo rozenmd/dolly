@@ -101,6 +101,7 @@ import {
   notOwnTask,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
+  MAX_SPAWN_MODEL_ID_LENGTH,
   resolveWorkerSettings,
   SessionIndex,
   transcriptTail,
@@ -3124,9 +3125,13 @@ export class Agent extends DurableObject<Env> {
       Effect.runPromise(
         this.modelAccess.pipe(
           Effect.map(({ connected, goModels }) => {
-            const refused = Schema.is(Schema.String)(model)
-              ? modelUnavailable(model, connected, goModels)
-              : "The model must be an exact model id.";
+            const refused =
+              !listAccepted ||
+              (Predicate.isString(model) &&
+                model.length > 0 &&
+                model.length <= MAX_SPAWN_MODEL_ID_LENGTH)
+                ? modelUnavailable(model, connected, goModels)
+                : `The model must be an exact model id of at most ${MAX_SPAWN_MODEL_ID_LENGTH} characters.`;
 
             if (!listAccepted || refused === undefined) return refused;
 
