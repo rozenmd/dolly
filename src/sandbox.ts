@@ -350,6 +350,7 @@ const JobReport = Schema.Struct({
   exitCode: Schema.optional(Schema.Number),
   timedOut: Schema.optional(Schema.Boolean),
   stopped: Schema.optional(Schema.Boolean),
+  stopConfirmed: Schema.optional(Schema.Boolean),
   startedAt: Schema.optional(Schema.NullOr(Schema.Number)),
   finishedAt: Schema.optional(Schema.Number),
   stdout: Schema.optional(Schema.String),
@@ -2144,6 +2145,7 @@ export class Sandbox extends DurableObject<Env> {
         exitCode: status.exitCode,
         timedOut: status.timedOut,
         stopped: status.stopped ?? record.stopped,
+        stopConfirmed: status.stopConfirmed,
         finishedAt: status.finishedAt ?? Date.now(),
       };
 
@@ -2187,7 +2189,13 @@ export class Sandbox extends DurableObject<Env> {
               }
             : yield* this.probeJob(record);
 
-          const { stdout: _stdout, stderr: _stderr, ...summary } = status;
+          const {
+            stdout: _stdout,
+            stderr: _stderr,
+            stopConfirmed: _confirmed,
+            ...summary
+          } = status;
+
           jobs.push(summary);
         }
 
@@ -2209,11 +2217,19 @@ export class Sandbox extends DurableObject<Env> {
 
         const container = this.liveContainer();
 
-        if (record.outcome || !container) return yield* this.probeJob(record);
+        if (record.outcome || !container) {
+          const { stopConfirmed: _, ...status } = yield* this.probeJob(record);
+
+          return status;
+        }
 
         const stopping = { ...record, stopped: true };
         yield* attempt("sandbox.job.record", () => this.ctx.storage.put(key, stopping));
-        yield* this.jobCommand(container, ["stop", `${SHELL_JOB_DIRECTORY}/${id}`]);
+
+        const requested = yield* this.jobCommand(container, [
+          "stop",
+          `${SHELL_JOB_DIRECTORY}/${id}`,
+        ]);
 
         let status = yield* this.probeJob(stopping);
 
@@ -2222,7 +2238,11 @@ export class Sandbox extends DurableObject<Env> {
           status = yield* this.probeJob(stopping);
         }
 
-        return status;
+        if (requested.exitCode === 0 && requested.stdout.trim() === "stopping") return status;
+
+        const { stopConfirmed: _, ...unconfirmed } = status;
+
+        return unconfirmed;
       }),
     );
   }

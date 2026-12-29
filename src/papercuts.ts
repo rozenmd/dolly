@@ -1110,6 +1110,8 @@ type Reply = typeof ToolReply.Type;
 
 const decodeReply = Schema.decodeUnknownOption(ToolReply);
 
+const confirmedStop = Schema.is(Schema.Struct({ stopConfirmed: Schema.Literal(true) }));
+
 const decodeCommand = Schema.decodeUnknownOption(Schema.Struct({ command: Schema.String }));
 
 const decodeOperation = Schema.decodeUnknownOption(
@@ -1373,7 +1375,7 @@ function summarize(
 
 export function toolFailure(
   result: ToolExecutionResult,
-  call?: { readonly arguments?: object },
+  call?: { readonly name?: string; readonly arguments?: object },
   safe: (text: string) => string = (text) => text,
 ): string | undefined {
   const failures: string[] = [];
@@ -1407,10 +1409,20 @@ export function toolFailure(
       continue;
     }
 
+    const stopped =
+      call?.name === "shell_jobs" &&
+      !result.isError &&
+      !value.timedOut &&
+      (value.exitCode === 143 || value.exitCode === 137) &&
+      confirmedStop(result.details);
+
     if (
       value.ok === false ||
       value.error ||
-      (value.exitCode !== undefined && value.exitCode !== 0 && !expectedOutcome(value, command)) ||
+      (value.exitCode !== undefined &&
+        value.exitCode !== 0 &&
+        !stopped &&
+        !expectedOutcome(value, command)) ||
       (result.isError && value.exitCode === undefined)
     ) {
       const summary = summarize(value, command, safe, operation);
