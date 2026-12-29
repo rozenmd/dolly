@@ -22314,7 +22314,7 @@ export class Agent extends DurableObject<Env> {
     messages: readonly Message[],
     context: Context,
   ) {
-    const { turns, inputs } = await this.harness.commit(async (tx) => {
+    const { first, inputs } = await this.harness.commit(async (tx) => {
       const run = (await tx.doc(LiveDoc, id)).run;
 
       if (run?.taskId !== task) throw new Error("Attachment run is no longer active");
@@ -22329,46 +22329,62 @@ export class Agent extends DurableObject<Env> {
         if (submission.type === "input") inputs.add(submission.entry);
       }
 
-      return { turns: run.turns, inputs };
+      return { first: run.first, inputs };
     }, context);
 
     const current = new Set<Message>();
     const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
 
-    if (turns > 0 && lastAssistant >= 0)
-      for (const message of messages.slice(lastAssistant + 1))
-        if (message.role === "toolResult") current.add(message);
+    const unseenTools = new Set<Message>(
+      messages.slice(lastAssistant + 1).filter((message) => message.role === "toolResult"),
+    );
 
-    const imageUsers = (items: readonly Message[]) =>
+    if (first === undefined) for (const message of unseenTools) current.add(message);
+
+    const imageMessages = (items: readonly Message[]) =>
       items.filter(
         (message) =>
-          message.role === "user" &&
+          (message.role === "user" || message.role === "toolResult") &&
           !Predicate.isString(message.content) &&
           message.content.some((block) => block.type === "image" && block.data.startsWith("r2://")),
       );
 
-    const requested = imageUsers(messages);
+    const requested = imageMessages(messages);
 
-    if (inputs.size === 0 || requested.length === 0) return current;
+    if (
+      !requested.some((message) =>
+        message.role === "user" ? inputs.size > 0 : first !== undefined && unseenTools.has(message),
+      )
+    )
+      return current;
     const conversation = await this.harness.conversation(id, context);
 
     if (conversation === undefined) throw new Error("Attachment conversation is unavailable");
     const view = await conversation.context(context);
-    const visible = imageUsers(view.messages);
+    const visible = imageMessages(view.messages);
 
     if (visible.length !== requested.length) throw new Error("Attachment context changed");
 
-    const active = new Set(
-      view.contributions.flatMap((group, index) =>
-        inputs.has(view.entries[index].id) ? group : [],
-      ),
-    );
+    const entries = new Map<Message, EntryId>();
+
+    for (const [index, group] of view.contributions.entries())
+      for (const message of group) entries.set(message, view.entries[index].id);
 
     for (const [index, message] of visible.entries()) {
-      if (JSON.stringify(message) !== JSON.stringify(requested[index]))
-        throw new Error("Attachment context changed");
+      const input = requested[index];
 
-      if (active.has(message)) current.add(requested[index]);
+      if (JSON.stringify(message) !== JSON.stringify(input))
+        throw new Error("Attachment context changed");
+      const entry = entries.get(message);
+
+      if (entry === undefined) throw new Error("Attachment source is unavailable");
+
+      if (
+        message.role === "user"
+          ? inputs.has(entry)
+          : unseenTools.has(input) && (first === undefined || entry >= first)
+      )
+        current.add(input);
     }
 
     return current;

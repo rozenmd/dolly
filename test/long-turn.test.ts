@@ -11,7 +11,7 @@ import * as instructions from "../src/instructions";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
-import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { INSTRUCTIONS_UNAVAILABLE, InstructionContext } from "../src/instruction-context";
 import { TRANSIENT_RETRIES } from "../src/model-defaults";
 import { InstructionRequests } from "../src/instruction-models";
@@ -1633,6 +1633,126 @@ it("refuses an unanswered image steer even when a text steer follows it at the s
     ]),
   );
 });
+
+it.each(["fresh", "retry", "legacy"] as const)(
+  "refuses a missing screenshot within its %s tool run but substitutes it on the next prompt",
+  { timeout: 15_000 },
+  async (scenario) => {
+    await abortAllDurableObjects();
+    let screenshot: string | undefined;
+    const release = Promise.withResolvers<void>();
+    const open = Harness.open;
+    const data = btoa("fixture screenshot");
+
+    vi.spyOn(Harness, "open").mockImplementation((storage, options, context) => {
+      const registry = createRegistry();
+
+      for (const extension of options.registry.snapshot().installed())
+        registry.install({
+          ...extension,
+          tools: extension.tools?.map((tool) =>
+            tool.name === "retitle_session"
+              ? {
+                  ...tool,
+                  execute: async () => {
+                    const images = await storeImages(env.SCREENSHOTS, [
+                      { mimeType: "image/png", data },
+                    ]);
+
+                    screenshot = images[0].data.slice(5);
+                    await release.promise;
+
+                    return { output: images };
+                  },
+                }
+              : tool,
+          ),
+        });
+
+      return open(storage, { ...options, registry }, context);
+    });
+
+    const id = await claudeSession();
+    const duringRun = scenario === "retry" ? 2 : 1;
+
+    const requests = capturePolicyPayloads(async (round) => {
+      if (round === 1)
+        return claude(
+          [
+            {
+              type: "tool_use",
+              id: "toolu_fixture",
+              name: "retitle_session",
+              input: { title: "Fixture" },
+            },
+          ],
+          "tool_use",
+        );
+
+      if (scenario === "retry" && round === 2) {
+        if (screenshot === undefined) throw new Error("Missing fixture screenshot");
+        await env.SCREENSHOTS.delete(screenshot);
+
+        return new Response(
+          'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Provider overloaded"}}\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+
+      return claude([{ type: "text", text: "Follow-up answered" }], "end_turn");
+    });
+
+    try {
+      await prompt(id, "Start a tool round");
+      await expect.poll(() => screenshot).toBeDefined();
+
+      if (scenario === "legacy")
+        await runInDurableObject(await agentFor(env, id), async (agent) => {
+          const conversation = await agent["conversationOf"](id);
+
+          if (conversation === undefined) throw new Error("Missing session conversation");
+          await agent["harness"].commit(async (tx) => {
+            const run = (await tx.doc(LiveDoc, conversation)).run;
+
+            if (run?.turns !== 1) throw new Error("Expected a live tool round");
+            run.turns = 0;
+          }, BACKGROUND_CONTEXT);
+        });
+
+      if (screenshot === undefined) throw new Error("Missing fixture screenshot");
+
+      if (scenario !== "retry") await env.SCREENSHOTS.delete(screenshot);
+    } finally {
+      release.resolve();
+    }
+
+    await expect
+      .poll(async () => live(await readSession(id))?.runFailure?.detail, { timeout: 8_000 })
+      .toBe(
+        "A tool screenshot is no longer available. No model request was made. Run the tool again.",
+      );
+    expect(requests).toHaveLength(duringRun);
+
+    await prompt(id, "Unrelated question");
+    await finished(id, "Follow-up answered");
+    expect(requests).toHaveLength(duringRun + 1);
+    expect(requests.at(-1)?.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: "user",
+          content: expect.arrayContaining([
+            expect.objectContaining({
+              type: "tool_result",
+              tool_use_id: "toolu_fixture",
+              content:
+                "[Dolly: an image attached earlier in this conversation is no longer available.]",
+            }),
+          ]),
+        }),
+      ]),
+    );
+  },
+);
 
 it.each(["head", "get", "body"] as const)(
   "retries an R2 %s that throws once and sends the real image in exactly one provider request",
