@@ -1518,19 +1518,27 @@ it.each(
     ] as const
   ).flatMap((scenario) =>
     [
-      SUBREQUEST_LIMIT,
-      SUBREQUEST_LIMIT_WITH_DETAIL,
-      `${SUBREQUEST_LIMIT}: Try again later.`,
-      `remote exception: ${SUBREQUEST_LIMIT}`,
-      `remote exception: remote exception: ${SUBREQUEST_LIMIT_WITH_DETAIL}`,
-      `remote exception: remote exception: ${SUBREQUEST_LIMIT}. Retry in a separate request.`,
-      OTHER_FAILURE,
-      `remote exception: ${OTHER_FAILURE}`,
-    ].map((message) => ({ ...scenario, message })),
+      { message: SUBREQUEST_LIMIT, recognized: true },
+      { message: SUBREQUEST_LIMIT_WITH_DETAIL, recognized: true },
+      { message: `${SUBREQUEST_LIMIT}. Try again later.`, recognized: true },
+      { message: `remote exception: ${SUBREQUEST_LIMIT}`, recognized: true },
+      {
+        message: `remote exception: remote exception: ${SUBREQUEST_LIMIT_WITH_DETAIL}`,
+        recognized: true,
+      },
+      {
+        message: `remote exception: remote exception: ${SUBREQUEST_LIMIT}. Retry in a separate request.`,
+        recognized: true,
+      },
+      { message: `${SUBREQUEST_LIMIT}: Try again later.`, recognized: false },
+      { message: `${SUBREQUEST_LIMIT} by the test adapter`, recognized: false },
+      { message: OTHER_FAILURE, recognized: false },
+      { message: `remote exception: ${OTHER_FAILURE}`, recognized: false },
+    ].map((form) => ({ ...scenario, ...form })),
   ),
 )(
   "surfaces and records a $stage rejection at depth $depth: $message",
-  async ({ stage, operation, depth, message, guidance }) => {
+  async ({ stage, operation, depth, message, guidance, recognized }) => {
     const spawnPrompt = "Delegate one scratch task";
     const callId = "diagnostic_spawn";
     const outputs: string[] = [];
@@ -1585,7 +1593,7 @@ it.each(
 
     const logs = vi.spyOn(console, "warn");
 
-    const expected = !message.endsWith(OTHER_FAILURE)
+    const expected = recognized
       ? `${SUBREQUEST_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to check for the child. ${guidance}`
       : message;
 
@@ -1614,7 +1622,7 @@ it.each(
 
     const spawnLogs = logs.mock.calls.filter(([event]) => event === "spawn_task_subrequest_depth");
     expect(spawnLogs).toEqual(
-      !message.endsWith(OTHER_FAILURE)
+      recognized
         ? [
             [
               "spawn_task_subrequest_depth",
@@ -1660,7 +1668,7 @@ function spawnDiagnosticModel(args: Record<string, string>, list = false) {
 }
 
 const diagnosticOutput = (
-  stage: "preflight" | "create" | "publish",
+  stage: "preflight" | "create" | "record" | "publish",
   operation: string,
   depth: number | "unknown",
   hosting: "homed" | "owner-hosted",
@@ -1676,7 +1684,7 @@ const diagnosticOutput = (
 const SPAWN_WARNING = "spawn_task_subrequest_depth";
 
 function diagnosticWarning(
-  stage: "preflight" | "create" | "publish",
+  stage: "preflight" | "create" | "record" | "publish",
   operation: string,
   depth: number | "unknown",
   hosting: "homed" | "owner-hosted",
@@ -1702,7 +1710,7 @@ it.each([
     started: false,
     listed: false,
   },
-  { boundary: "record", stage: "publish", operation: "child.record", started: true, listed: false },
+  { boundary: "record", stage: "record", operation: "child.record", started: true, listed: false },
   {
     boundary: "published",
     stage: "publish",
