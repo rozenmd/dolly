@@ -92,7 +92,11 @@ function answer(text = "Child answer") {
   });
 }
 
-function toolCall(name: string, args: Record<string, string | boolean | undefined>, id = name) {
+function toolCall(
+  name: string,
+  args: Record<string, string | boolean | null | undefined>,
+  id = name,
+) {
   return sse({
     type: "function_call",
     id: `fc_${id}`,
@@ -1775,6 +1779,110 @@ it.each([false, true])(
   40_000,
 );
 
+it.each([undefined, "gpt-6-sol"])(
+  "a null tool model inherits the usual model and follows a later Workers change (Workers model=%s)",
+  async (workerModel) => {
+    const runs: string[] = [];
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("Null model worker")) {
+        runs.push(request.model);
+
+        return answer("Worker done");
+      }
+
+      return request.recent.length > 0
+        ? answer("Delegated")
+        : toolCall("spawn_task", { prompt: "Null model worker", model: null });
+    });
+
+    const parent = await root();
+
+    if (workerModel) expect((await configure(parent, { workerModel })).status).toBe(200);
+
+    const sent = await post(`${parent}/messages`, {
+      content: "Delegate",
+      requestId: crypto.randomUUID(),
+    });
+
+    expect(sent.status).toBe(202);
+    await expect.poll(() => runs, { timeout: 10_000 }).toEqual([workerModel ?? "gpt-6-luna"]);
+
+    const child = (await childrenOf(parent)).children[0]?.id ?? "";
+
+    await idle(parent, child);
+    expect((await configure(parent, { workerModel: "gpt-6.2-astra" })).status).toBe(200);
+
+    const resumed = await post(`${parent}/children/${child}/messages`, {
+      content: "Continue task",
+      requestId: crypto.randomUUID(),
+    });
+
+    expect(resumed.status).toBe(202);
+    await expect
+      .poll(() => runs, { timeout: 10_000 })
+      .toEqual([workerModel ?? "gpt-6-luna", "gpt-6.2-astra"]);
+    await idle(parent, child);
+  },
+  25_000,
+);
+
+it("refuses a per-task model when the spawner's Workers settings cannot be read", async () => {
+  let output: string | undefined;
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Worker with unreadable settings"))
+      return answer("Unexpected worker");
+
+    if (request.recent.length === 0)
+      return toolCall("spawn_task", {
+        prompt: "Worker with unreadable settings",
+        model: "gpt-6-sol",
+      });
+
+    output = request.recent[0];
+
+    return answer("Refusal observed");
+  });
+
+  const parent = await root();
+  const error = "Fixture: could not read Workers settings";
+  let reads = 0;
+  let restore = () => {};
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const original = agent["workerSettings"];
+    agent["workerSettings"] = async () => {
+      reads += 1;
+
+      return { error };
+    };
+
+    restore = () => {
+      agent["workerSettings"] = original;
+    };
+  });
+
+  try {
+    const sent = await post(`${parent}/messages`, {
+      content: "Delegate",
+      requestId: crypto.randomUUID(),
+    });
+
+    expect(sent.status).toBe(202);
+    await expect.poll(() => output, { timeout: 10_000 }).toContain(error);
+    expect(reads).toBeGreaterThan(0);
+    expect(spawned([output ?? ""])).toBeUndefined();
+    expect((await childrenOf(parent)).total).toBe(0);
+  } finally {
+    restore();
+  }
+}, 20_000);
+
 it("keeps a tool-selected child a reporting worker, and delegates from it with or without an override", async () => {
   const models = new Map<string, string>();
   let reportOutput: string | undefined;
@@ -1855,6 +1963,7 @@ it("keeps a tool-selected child a reporting worker, and delegates from it with o
 
 it("refuses unknown, disconnected and inexact model ids with only available alternatives", async () => {
   const attempts = [
+    "",
     "unknown-fixture-model",
     "claude-opus-5-5",
     "GPT-6-LUNA",
@@ -2043,7 +2152,11 @@ it("builds spawn_task from the real schema", () => {
   );
 });
 
-const replaySpawn = (parent: string, taskId: string, saved: Record<string, string>) =>
+const replaySpawn = (
+  parent: string,
+  taskId: string,
+  saved: Record<string, typeof Schema.Json.Type>,
+) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const { conversation } = await conversationIn(agent, parent);
 
@@ -2058,6 +2171,42 @@ const replaySpawn = (parent: string, taskId: string, saved: Record<string, strin
 
     return (result.output ?? []).flatMap((block) => (block.type === "text" ? [block.text] : []));
   });
+
+it("treats a saved null model like an omitted model at execution and recovery", async () => {
+  mockFetch(async () => answer());
+  const parent = await root();
+  expect((await configure(parent, { workerModel: "gpt-6-sol" })).status).toBe(200);
+
+  const prompt = "Recover a worker with inherited settings";
+  const first = await replaySpawn(parent, "replayed-null", { prompt, model: null });
+  const child = spawned(first) ?? "";
+
+  expect(child).not.toBe("");
+  await idle(parent, child);
+  expect(await listed(child)).toMatchObject({ model: "gpt-6-sol" });
+
+  const replayed = await replaySpawn(parent, "replayed-null", { prompt });
+  expect(spawned(replayed)).toBe(child);
+  expect((await childrenOf(parent)).total).toBe(1);
+}, 20_000);
+
+it("refuses malformed saved models at execution without starting a child", async () => {
+  mockFetch(async () => answer());
+  const parent = await root();
+  const malformed = ["", true, 9, ["gpt-6-sol"], { id: "gpt-6-sol" }];
+
+  for (const [index, model] of malformed.entries()) {
+    const result = await replaySpawn(parent, `malformed-model-${index}`, {
+      prompt: "Invalid recovery",
+      model,
+    });
+
+    expect(result.join(" ")).toMatch(/refus|invalid|exact model/i);
+    expect(spawned(result)).toBeUndefined();
+  }
+
+  expect((await childrenOf(parent)).total).toBe(0);
+}, 20_000);
 
 it("replays a valid per-task model once and refuses an invalid model at execution", async () => {
   mockFetch(async () => answer());
