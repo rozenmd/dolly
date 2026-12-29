@@ -15,6 +15,7 @@ import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { INSTRUCTIONS_UNAVAILABLE, InstructionContext } from "../src/instruction-context";
 import { TRANSIENT_RETRIES } from "../src/model-defaults";
 import { InstructionRequests } from "../src/instruction-models";
+import { storeImages } from "../src/images";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { CHIEF_KEY } from "../src/chief";
 import { Agent } from "../src/agent";
@@ -1402,13 +1403,13 @@ it.each(["source_missing", "home_mismatch"] as const)(
   },
 );
 
-async function promptWithImage(id: string, content: string, data: string) {
+async function promptWithImages(id: string, content: string, ...data: string[]) {
   const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
     method: "POST",
     headers,
     body: JSON.stringify({
       content,
-      images: [{ mimeType: "image/png", data }],
+      images: data.map((image) => ({ mimeType: "image/png", data: image })),
       requestId: crypto.randomUUID(),
     }),
   });
@@ -1425,25 +1426,34 @@ it.each(["head", "get"] as const)(
       claude([{ type: "text", text: `Fixture answer ${round}` }], "end_turn"),
     );
 
-    await promptWithImage(id, "Review this image", btoa("image fixture"));
+    const data = [btoa("missing image"), btoa("live image")];
+
+    const [missing, retained] = await storeImages(
+      env.SCREENSHOTS,
+      data.map((image) => ({ mimeType: "image/png", data: image })),
+    );
+
+    const missingKey = missing.data.slice(5);
+
+    await promptWithImages(id, "Review these images", ...data);
     await finished(id, "Fixture answer 1");
     expect(requests).toHaveLength(1);
 
     const stored = (await readSession(id)).entries[0];
-    const [object] = (await env.SCREENSHOTS.list()).objects;
 
     expect(stored.model?.[0]).toMatchObject({
       role: "user",
-      content: [
-        { type: "text", text: "Review this image" },
-        { type: "image", mimeType: "image/png", data: `r2://${object.key}` },
-      ],
+      content: [{ type: "text", text: "Review these images" }, missing, retained],
     });
 
-    if (method === "head") await env.SCREENSHOTS.delete(object.key);
+    if (method === "head") await env.SCREENSHOTS.delete(missingKey);
     else
       await runInDurableObject(await agentFor(env, id), (agent) => {
-        vi.spyOn(agent["env"].SCREENSHOTS, "get").mockResolvedValue(null);
+        const bucket = agent["env"].SCREENSHOTS;
+        const get = bucket.get.bind(bucket);
+        vi.spyOn(bucket, "get").mockImplementation((key) =>
+          key === missingKey ? Promise.resolve(null) : get(key),
+        );
       });
 
     const warn = vi.spyOn(console, "warn");
@@ -1468,10 +1478,14 @@ it.each(["head", "get"] as const)(
             expect.objectContaining({
               role: "user",
               content: [
-                expect.objectContaining({ type: "text", text: "Review this image" }),
+                expect.objectContaining({ type: "text", text: "Review these images" }),
                 expect.objectContaining({
                   type: "text",
-                  text: "[An image attached earlier is no longer available.]",
+                  text: "[Dolly: an image attached earlier in this conversation is no longer available.]",
+                }),
+                expect.objectContaining({
+                  type: "image",
+                  source: { type: "base64", media_type: "image/png", data: data[1] },
                 }),
               ],
             }),
@@ -1490,7 +1504,7 @@ it.each(["head", "get"] as const)(
 );
 
 it.each(["head", "get"] as const)(
-  "refuses a missing newest image at the R2 %s with reattachment guidance before calling the provider",
+  "refuses a fresh prompt with one live and one missing image at R2 %s before calling the provider",
   async (method) => {
     const id = await claudeSession();
 
@@ -1498,22 +1512,89 @@ it.each(["head", "get"] as const)(
       claude([{ type: "text", text: "Unexpected answer" }], "end_turn"),
     );
 
-    const missing = await runInDurableObject(await agentFor(env, id), (agent) =>
-      vi.spyOn(agent["env"].SCREENSHOTS, method).mockResolvedValue(null),
+    const data = [btoa("missing image"), btoa("live image")];
+
+    const [missing, retained] = await storeImages(
+      env.SCREENSHOTS,
+      data.map((image) => ({ mimeType: "image/png", data: image })),
     );
 
-    await promptWithImage(id, "Review this image", btoa("image fixture"));
+    const read = await runInDurableObject(await agentFor(env, id), (agent) => {
+      const bucket = agent["env"].SCREENSHOTS;
+      const original = bucket[method].bind(bucket);
+
+      return vi
+        .spyOn(bucket, method)
+        .mockImplementation((key: string) =>
+          key === missing.data.slice(5) ? Promise.resolve(null) : original(key),
+        );
+    });
+
+    await promptWithImages(id, "Review these images", ...data);
     await expect
       .poll(async () => live(await readSession(id))?.runFailure?.detail)
       .toBe(
         "An image attached to this prompt is no longer available. No model request was made. Attach the image again or remove it.",
       );
-    expect(missing).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls).toEqual([[retained.data.slice(5)], [missing.data.slice(5)]]);
     expect(requests).toHaveLength(0);
   },
 );
 
-it.each(["head", "get"] as const)(
+it("refuses an unanswered image steer even when a text steer follows it at the same boundary", async () => {
+  const id = await claudeSession();
+  const gate = Promise.withResolvers<void>();
+
+  const requests = capturePolicyPayloads(async (round) => {
+    if (round !== 1) return claude([{ type: "text", text: "Unexpected answer" }], "end_turn");
+    await gate.promise;
+
+    return claude(
+      [
+        {
+          type: "tool_use",
+          id: "toolu_fixture",
+          name: "retitle_session",
+          input: { title: "Fixture title" },
+        },
+      ],
+      "tool_use",
+    );
+  });
+
+  try {
+    await prompt(id, "Start a turn");
+    await expect.poll(() => requests.length).toBe(1);
+    await promptWithImages(id, "Image steer", btoa("steered image"));
+    await prompt(id, "Text steer", true);
+    const [object] = (await env.SCREENSHOTS.list()).objects;
+
+    await env.SCREENSHOTS.delete(object.key);
+  } finally {
+    gate.resolve();
+  }
+
+  await expect
+    .poll(async () => live(await readSession(id))?.runFailure?.detail)
+    .toBe(
+      "An image attached to this prompt is no longer available. No model request was made. Attach the image again or remove it.",
+    );
+  expect(requests).toHaveLength(1);
+  expect((await readSession(id)).entries.flatMap(({ model }) => model ?? [])).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ role: "user", content: "Text steer" }),
+      expect.objectContaining({
+        role: "user",
+        content: [
+          expect.objectContaining({ type: "text", text: "Image steer" }),
+          expect.objectContaining({ type: "image", mimeType: "image/png" }),
+        ],
+      }),
+    ]),
+  );
+});
+
+it.each(["head", "get", "body"] as const)(
   "retries an R2 %s that throws once and sends the real image in exactly one provider request",
   async (method) => {
     const id = await claudeSession();
@@ -1522,13 +1603,25 @@ it.each(["head", "get"] as const)(
       claude([{ type: "text", text: "Image received" }], "end_turn"),
     );
 
-    const read = await runInDurableObject(await agentFor(env, id), (agent) =>
-      vi.spyOn(agent["env"].SCREENSHOTS, method).mockRejectedValueOnce(new Error("Read failed")),
-    );
+    const read = await runInDurableObject(await agentFor(env, id), (agent) => {
+      const bucket = agent["env"].SCREENSHOTS;
+      const error = new Error("Read failed");
+
+      if (method !== "body") return vi.spyOn(bucket, method).mockRejectedValueOnce(error);
+      const get = bucket.get.bind(bucket);
+
+      return vi.spyOn(bucket, "get").mockImplementationOnce(async (key) => {
+        const object = await get(key);
+
+        if (object) vi.spyOn(object, "arrayBuffer").mockRejectedValueOnce(error);
+
+        return object;
+      });
+    });
 
     const data = btoa("image fixture");
 
-    await promptWithImage(id, "Review this image", data);
+    await promptWithImages(id, "Review this image", data);
     await finished(id, "Image received");
     expect(read).toHaveBeenCalledTimes(2);
     expect(requests).toHaveLength(1);
@@ -1558,7 +1651,7 @@ it.each(["head", "get"] as const)(
       claude([{ type: "text", text: "Image received" }], "end_turn"),
     );
 
-    await promptWithImage(id, "Review this image", btoa("image fixture"));
+    await promptWithImages(id, "Review this image", btoa("image fixture"));
     await finished(id, "Image received");
     expect(requests).toHaveLength(1);
 
@@ -1670,7 +1763,7 @@ it("aborts an in-flight attachment retry before the R2 read settles", async () =
   );
 
   try {
-    await promptWithImage(id, "Review this image", btoa("image fixture"));
+    await promptWithImages(id, "Review this image", btoa("image fixture"));
     await expect.poll(() => head.mock.calls.length).toBe(2);
     expect(live(await readSession(id))?.run).toBeDefined();
 
@@ -1705,7 +1798,7 @@ it("does not retry an image GET after using its one retry to recover HEAD", asyn
     };
   });
 
-  await promptWithImage(id, "Review this image", btoa("image fixture"));
+  await promptWithImages(id, "Review this image", btoa("image fixture"));
   await expect
     .poll(async () => live(await readSession(id))?.runFailure?.detail)
     .toBe(

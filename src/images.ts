@@ -124,8 +124,6 @@ async function readImage<T>(
 
 export class MissingPromptImage extends Error {}
 
-type ImagePosition = "prompt" | "history" | "current";
-
 async function headAttachment(bucket: R2Bucket, key: string, signal: AbortSignal | undefined) {
   signal?.throwIfAborted();
 
@@ -154,16 +152,20 @@ export async function resolveAttachments(
   let { bytes, images, total, pages } = { ...DEFAULT_BUDGET, ...options };
   const { signal } = options;
 
+  const resolved = [...messages];
+  const newestUser = resolved.findLastIndex((message) => message.role === "user");
+  const answered = resolved.findLastIndex((message) => message.role === "assistant");
   let full = false;
   let missingImages = 0;
 
-  const missing = (position: ImagePosition): TextContent => {
-    if (position === "prompt") throw new MissingPromptImage("Screenshot is missing from R2");
-
-    if (position !== "history") throw new Error("Screenshot is missing from R2");
+  const missing = (required: boolean): TextContent => {
+    if (required) throw new MissingPromptImage("Screenshot is missing from R2");
     missingImages += 1;
 
-    return { type: "text", text: "[An image attached earlier is no longer available.]" };
+    return {
+      type: "text",
+      text: "[Dolly: an image attached earlier in this conversation is no longer available.]",
+    };
   };
 
   const document = async (block: TextContent, required: boolean): Promise<Block> => {
@@ -189,15 +191,15 @@ export async function resolveAttachments(
     return block;
   };
 
-  const hydrate = async (block: Block, position: ImagePosition, user: boolean): Promise<Block> => {
-    const required = position === "prompt";
-
-    if (block.type === "text") return user ? await document(block, required) : block;
+  const hydrate = async (block: Block, index: number, user: boolean): Promise<Block> => {
+    if (block.type === "text") return user ? await document(block, index === newestUser) : block;
 
     if (!block.data.startsWith("r2://")) return block;
 
     if (!Schema.is(ScreenshotReference)(block.data))
       throw new Error("Invalid screenshot reference");
+
+    const required = index > answered;
 
     if (!required && (full || images <= 0)) {
       full = true;
@@ -224,7 +226,7 @@ export async function resolveAttachments(
 
     const head = await load(() => bucket.head(key));
 
-    if (head.kind === "missing") return missing(position);
+    if (head.kind === "missing") return missing(required);
 
     if (!required && head.value.size > Math.min(bytes, total)) {
       full = true;
@@ -236,21 +238,18 @@ export async function resolveAttachments(
       const object = await bucket.get(key);
       signal?.throwIfAborted();
 
-      return object ? await object.arrayBuffer() : null;
+      return object === null ? null : Buffer.from(await object.arrayBuffer()).toString("base64");
     });
 
-    if (body.kind === "missing") return missing(position);
+    if (body.kind === "missing") return missing(required);
     bytes -= head.value.size;
     total -= head.value.size;
     images -= 1;
 
-    return { ...block, data: Buffer.from(body.value).toString("base64") };
+    return { ...block, data: body.value };
   };
 
-  const resolved = [...messages];
-  const prompt = resolved.findLastIndex((message) => message.role === "user");
-
-  const resolve = async (index: number, position: ImagePosition) => {
+  const resolve = async (index: number) => {
     const message = resolved[index];
 
     if (
@@ -262,16 +261,15 @@ export async function resolveAttachments(
     const content: Block[] = [];
 
     for (let block = message.content.length - 1; block >= 0; block -= 1)
-      content.unshift(await hydrate(message.content[block], position, message.role === "user"));
+      content.unshift(await hydrate(message.content[block], index, message.role === "user"));
 
     resolved[index] = message.role === "user" ? { ...message, content } : { ...message, content };
   };
 
-  if (prompt >= 0) await resolve(prompt, "prompt");
+  if (newestUser >= 0) await resolve(newestUser);
 
   for (let index = resolved.length - 1; index >= 0; index -= 1)
-    if (index !== prompt)
-      await resolve(index, prompt < 0 || index < prompt ? "history" : "current");
+    if (index !== newestUser) await resolve(index);
 
   if (missingImages > 0)
     console.warn(
