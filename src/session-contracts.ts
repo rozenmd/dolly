@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { canonicalModel } from "./model-aliases";
 import { SPEEDS } from "./model-capabilities";
 
 export const SessionScope = Schema.Literals(["active", "archived", "reviews", "pinned", "all"]);
@@ -120,6 +121,28 @@ export type PullRequestSummary = {
 };
 
 export type SavedSession = typeof SavedSession.Type;
+
+export function currentSessionModels(row: SavedSession): SavedSession {
+  const model = canonicalModel(row.model);
+  const workerModel = row.workerModel === undefined ? undefined : canonicalModel(row.workerModel);
+
+  const workerFallbackModel =
+    row.workerFallbackModel === undefined ? undefined : canonicalModel(row.workerFallbackModel);
+
+  if (
+    model === row.model &&
+    workerModel === row.workerModel &&
+    workerFallbackModel === row.workerFallbackModel
+  )
+    return row;
+
+  return {
+    ...row,
+    model,
+    ...(workerModel !== undefined && { workerModel }),
+    ...(workerFallbackModel !== undefined && { workerFallbackModel }),
+  };
+}
 
 type SavedSessionTextKey = {
   [K in keyof SavedSession]-?: string extends NonNullable<SavedSession[K]> ? K : never;

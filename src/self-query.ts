@@ -1,5 +1,6 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { canonicalModel } from "./model-aliases";
 import { StandingProposalKind } from "./session-contracts";
 import { PUBLIC_WRITE_RULE, type Visibility } from "./repository-privacy";
 import { fuseByRank, MERGE_DEPTH } from "./search-merge";
@@ -405,7 +406,7 @@ async function listSessions(
       kind: sessionKind(session),
       repository: session.repository || null,
       ref: session.ref,
-      model: session.model,
+      model: canonicalModel(session.model),
       lastPromptAt: iso(session.updatedAt),
       running: Boolean(session.running),
       activity: session.activity,
@@ -632,7 +633,7 @@ async function transcriptAnswer(
       id: tail.session.id,
       title: tail.session.title,
       repository: tail.session.repository || null,
-      model: tail.session.model,
+      model: canonicalModel(tail.session.model),
       running: Boolean(tail.session.running),
       archived: Boolean(tail.session.archived),
       pullRequest: tail.session.pullRequest,
@@ -702,7 +703,7 @@ async function hostedReadSession(deps: SelfQueryDeps, session: SavedSession) {
       id: session.id,
       title: session.title,
       repository: session.repository || null,
-      model: session.model,
+      model: canonicalModel(session.model),
       running: Boolean(session.running),
       archived: Boolean(session.archived),
       pullRequest: session.pullRequest,

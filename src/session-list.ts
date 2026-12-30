@@ -11,7 +11,12 @@ import {
 import { sessionAttention } from "./attention";
 import { ConversationWorkspace, isReadOnly, type WorkspaceState } from "./workspace";
 import { redact } from "./diagnostics";
-import type { PullRequestState, SavedSession, SessionScope } from "./session-contracts";
+import {
+  currentSessionModels,
+  type PullRequestState,
+  type SavedSession,
+  type SessionScope,
+} from "./session-contracts";
 import { SessionIndex } from "./coordination";
 import { scanLive } from "./task-scans";
 import { sessionMetadataKey, type SessionMetadata } from "./model-defaults";
@@ -548,7 +553,7 @@ export async function buildSessionRow(
 
   const id = (await aliasOf(conversationId)) ?? String(conversationId);
 
-  const row: SavedSession = {
+  const row = currentSessionModels({
     id,
     ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
     ...(metadata?.createdAt && { createdAt: metadata.createdAt }),
@@ -622,7 +627,7 @@ export async function buildSessionRow(
         ? { ...pull, ...pullFields.summary }
         : pull,
     ...(attention && { attention }),
-  };
+  });
 
   if (ctx.work) ctx.work.rowsBuilt++;
 
