@@ -1250,6 +1250,7 @@ const done = "Fixture calls finished";
 function scopeScript(
   fixture: ScopeGitHub,
   calls: readonly (ScopeCall | { next: (init?: RequestInit) => ScopeCall })[],
+  observe?: (request: string) => void,
 ) {
   const requestWindows: ScopeGitHub["requests"][] = [];
   let at = 0;
@@ -1259,6 +1260,8 @@ function scopeScript(
     const url = new URL(input instanceof Request ? input.url : String(input));
 
     if (url.hostname !== "api.openai.com") return fixture.handler(input, init);
+
+    if (observe) observe(await new Request(input, init).text());
 
     if (at > 0 && at <= calls.length) requestWindows.push(fixture.requests.slice(start));
 
@@ -2282,5 +2285,144 @@ for (const kind of ["owner review", "session-object review", "owner web"] as con
         expect.soft(repositorySkills.toLowerCase()).not.toContain(repository);
       }
     }
+  }, 60_000);
+}
+
+for (const hosted of [false, true]) {
+  const label = hosted ? "session object" : "owner object";
+
+  it(`keeps an ask task's repository access separate from its parent review [${label}]`, async () => {
+    const fixture = scopeGitHub();
+
+    mockFixtureCheckout();
+    vi.spyOn(Sandbox.prototype, "skills").mockResolvedValue({
+      status: "ready",
+      inventory: "Fixture ask inventory",
+    });
+    await setupScope(fixture, hosted);
+    await owner().setSessionObjects(hosted, undefined, { github: hosted });
+
+    const parentCalls = [gitHubCall("repositories"), fileCall(PRIVATE_REPO)];
+
+    const verifyParent = (results: readonly ToolFacts[], windows: ScopeGitHub["requests"][]) => {
+      expect
+        .soft(reply(results[0]))
+        .toMatchObject({ ok: true, result: { repositories: [REPOSITORY] } });
+      refused(results[1]);
+      verifyNoOtherContent(windows[1] ?? [], fixture, PRIVATE_REPO);
+    };
+
+    const parentWindows = scopeScript(fixture, parentCalls);
+    const parent = await deliverScopeReview();
+
+    expect(parent.hosted).toBe(hosted);
+    verifyParent(await scopeResults(parent, parentCalls.length), parentWindows);
+
+    const workerCalls = [
+      gitHubCall("repositories"),
+      fileCall(PRIVATE_REPO),
+      workspaceCall("attach", INTERNAL_REPO),
+      fileCall(INTERNAL_REPO),
+    ];
+
+    const prompts: string[] = [];
+
+    scopeScript(fixture, workerCalls, (prompt) => prompts.push(prompt));
+
+    const started = await SELF.fetch(`https://worker/api/sessions/${parent.id}/children`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        requestId: crypto.randomUUID(),
+        mode: "ask",
+        repo: PRIVATE_REPO,
+        content: "Read the fixture checkout",
+      }),
+    });
+
+    expect(started.status, await started.clone().text()).toBe(202);
+
+    const { id } = await started.json<{ id: string }>();
+    const worker = { id, hosted };
+    const results = await scopeResults(worker, workerCalls.length);
+
+    const workspace = await runInDurableObject(hostingId(id, hosted), async (agent) => {
+      const conversation = await Effect.runPromise(agent["conversation"](id));
+
+      if (Option.isNone(conversation)) throw new Error("Expected the ask task conversation");
+
+      return agent["harness"].snapshot(
+        ConversationWorkspace,
+        conversation.value.id,
+        BACKGROUND_CONTEXT,
+      );
+    });
+
+    expect.soft(workspace?.reviewTarget).toBeUndefined();
+    expect.soft(workspace?.config).toMatchObject({ repository: PRIVATE_REPO, readOnly: true });
+    expect
+      .soft(workspace?.attached)
+      .toContainEqual(expect.objectContaining({ repository: INTERNAL_REPO, readOnly: true }));
+    expect.soft(results[0]?.text).toContain(PRIVATE_REPO);
+    expect.soft(results[0]?.text).toContain(INTERNAL_REPO);
+    expect.soft(reply(results[1])).toMatchObject({ ok: true });
+    expect.soft(results[1]?.text).toContain(`Fixture file in ${PRIVATE_REPO}`);
+    expect.soft(results[2]?.isError).toBe(false);
+    expect.soft(reply(results[3])).toMatchObject({ ok: true });
+    expect.soft(results[3]?.text).toContain(`Fixture file in ${INTERNAL_REPO}`);
+
+    const prompt = prompts[0] ?? "";
+    const workspaceContext = /<workspace-context>([\s\S]*?)<\/workspace-context>/.exec(prompt)?.[1];
+    const repositorySkills = /<repository-skills>([\s\S]*?)<\/repository-skills>/.exec(prompt)?.[1];
+
+    expect.soft(workspaceContext).toContain(PRIVATE_REPO);
+    expect.soft(repositorySkills).toContain(PRIVATE_REPO);
+    expect.soft(repositorySkills).toContain("Fixture ask inventory");
+
+    const key = githubThreadKey({
+      kind: "review",
+      installationId: 7,
+      repository: REPOSITORY,
+      number: 8,
+      sender: "trusted",
+      sha,
+    });
+
+    if (hosted)
+      await runInDurableObject(hostingId(parent.id, true), async (agent, state) => {
+        const adopted = agent["adopted"];
+
+        if (adopted?.thread === undefined)
+          throw new Error("Expected a recorded parent review thread");
+
+        const { thread, ...record } = adopted;
+
+        expect(thread).toBe(key);
+        await state.storage.put("session-home:adopted", record);
+      });
+
+    await runInDurableObject(owner(), (agent) =>
+      agent["harness"].commit(async (tx) => {
+        const threads = await tx.doc(GitHubThreads);
+
+        expect(threads.threads[key]).toBeDefined();
+        delete threads.threads[key];
+      }, BACKGROUND_CONTEXT),
+    );
+    await abortAllDurableObjects();
+
+    const resumed = scopeScript(fixture, parentCalls);
+
+    expect(
+      await hostingId(parent.id, hosted).prompt(
+        parent.id,
+        "Continue the fixture review",
+        crypto.randomUUID(),
+      ),
+    ).toBeDefined();
+    verifyParent(
+      (await scopeResults(parent, parentCalls.length * 2)).slice(-parentCalls.length),
+      resumed,
+    );
   }, 60_000);
 }
