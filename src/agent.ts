@@ -16995,7 +16995,7 @@ export class Agent extends DurableObject<Env> {
       const targetModel =
         unavailable !== undefined || keepFallback ? currentModel || resolved.model : resolved.model;
 
-      const changedModel = current.model?.modelId !== targetModel;
+      const changedModel = currentModel !== targetModel;
 
       const defaults = await Effect.runPromise(this.storedDefaults());
       const returnEffort = resolved.effort ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
@@ -17069,7 +17069,9 @@ export class Agent extends DurableObject<Env> {
 
         if (changedModel || thinkingLevel !== current.thinkingLevel)
           await configure(tx, id, {
-            model: { provider: modelProvider(targetModel), modelId: targetModel },
+            ...(changedModel && {
+              model: { provider: modelProvider(targetModel), modelId: targetModel },
+            }),
             thinkingLevel,
           });
 
@@ -24603,34 +24605,6 @@ export class Agent extends DurableObject<Env> {
           ),
           fallbackEffort(start.model, choice?.thinkingLevel),
         );
-      } else if (agent.model && canonicalModel(agent.model.modelId) !== agent.model.modelId) {
-        yield* attempt("pi.session.configure", async () => {
-          try {
-            await conversation.commit(async (tx) => {
-              if (await isWorking(tx, conversation.id)) return;
-
-              const { model } = await tx.doc(AgentDoc, conversation.id);
-
-              if (!model) return;
-
-              const modelId = canonicalModel(model.modelId);
-
-              if (modelId !== model.modelId)
-                await configure(tx, conversation.id, { model: { ...model, modelId } });
-            }, BACKGROUND_CONTEXT);
-          } catch (error) {
-            const reset = durableObjectStorageReset(
-              error instanceof Error || Predicate.isString(error) ? error : undefined,
-            );
-
-            if (reset) throw error;
-
-            console.warn("model_alias_rewrite_failed", {
-              event: "model_alias_rewrite_failed",
-              name: error instanceof Error ? error.name : "UnknownError",
-            });
-          }
-        });
       }
 
       return { started: true as const };
