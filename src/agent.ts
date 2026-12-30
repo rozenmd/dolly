@@ -23472,6 +23472,10 @@ export class Agent extends DurableObject<Env> {
 
     if (githubThread) return { kind: "github", review: githubThread[0].startsWith("review:") };
 
+    const workspace = await this.harness.snapshot(ConversationWorkspace, root, BACKGROUND_CONTEXT);
+
+    if (workspace?.reviewTarget !== undefined) return { kind: "github", review: true };
+
     return { kind: "web" };
   }
 
