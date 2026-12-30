@@ -39,3 +39,14 @@ describe("the model menu's subscription choices", () => {
     ).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"]);
   });
 });
+
+it("labels a saved Opus 5.5 choice as Opus 5.6 without offering the old id", () => {
+  expect(modelName("claude-opus-5-5")).toBe("Claude Opus 5.6");
+  expect(shortModelName("claude-opus-5-5")).toBe("Opus 5.6");
+  expect(SUBSCRIPTION_MODELS).toContainEqual({
+    group: CLAUDE,
+    value: "claude-opus-5-6",
+    label: "Claude Opus 5.6",
+  });
+  expect(SUBSCRIPTION_MODELS.map((option) => option.value)).not.toContain("claude-opus-5-5");
+});
