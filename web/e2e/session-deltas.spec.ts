@@ -257,6 +257,82 @@ test("loads the server list when browser storage cannot be read or written", asy
   expect(reads).toEqual(["active:none", "active:none"]);
 });
 
+async function watchUnexpectedTitle(page: Page, title: string) {
+  await page.addInitScript((title) => {
+    new MutationObserver((changes) => {
+      if (
+        document.body?.textContent.includes(title) ||
+        changes.some(
+          (change) =>
+            [...change.addedNodes].some((node) => node.textContent?.includes(title)) ||
+            change.oldValue?.includes(title),
+        )
+      )
+        document.documentElement.dataset.unexpectedTitleRendered = "yes";
+    }).observe(document, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      characterDataOldValue: true,
+    });
+  }, title);
+
+  return async () => {
+    await page.afterPaint();
+    await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+    expect(
+      await page.evaluate(() => document.documentElement.dataset.unexpectedTitleRendered),
+    ).toBeUndefined();
+  };
+}
+
+test("ignores the old saved list when browser storage refuses to remove it", async ({ page }) => {
+  const old = { ...task, id: "old-task", title: "Previously saved example" };
+  const noOldTitle = await watchUnexpectedTitle(page, old.title);
+
+  await page.addInitScript((row) => {
+    const key = "dolly.sessions.cache.v2";
+    localStorage.setItem(key, JSON.stringify({ rows: [row], version: 40, activeCount: 1 }));
+    const remove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (name) {
+      if (name === key) {
+        document.documentElement.dataset.refusedCacheRemoval = "yes";
+
+        throw new DOMException("Storage removal refused", "SecurityError");
+      }
+
+      remove.call(this, name);
+    };
+  }, old);
+
+  const release = Promise.withResolvers<void>();
+
+  await page.route("**/api/sessions?scope=active", async (route) => {
+    reads.push(`active:${route.request().headers()["if-none-match"] ?? "none"}`);
+    await release.promise;
+
+    return route.fulfill({ json: [task], headers: { ETag: '"1:active"' } });
+  });
+
+  try {
+    await page.goto("/");
+    await expect.poll(() => reads).toEqual(["active:none"]);
+    await noOldTitle();
+    expect(await page.evaluate(() => document.documentElement.dataset.refusedCacheRemoval)).toBe(
+      "yes",
+    );
+    expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2"))).toContain(
+      old.title,
+    );
+  } finally {
+    release.resolve();
+  }
+
+  await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
+  await noOldTitle();
+  expect(reads).toEqual(["active:none"]);
+});
+
 test("replaces held rows, skips unloaded rows and coalesces version invalidations", async ({
   page,
 }) => {
@@ -737,6 +813,7 @@ for (const body of [
 
     await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
     await expect(page.getByText("Legacy example", { exact: true })).toHaveCount(0);
+    expect(reads).toEqual(["active:none"]);
   });
 }
 
@@ -800,24 +877,30 @@ test("a failed cache write drops the stored proof and reload fetches the body", 
 test("new and legacy writers cannot pair one tab's body with another tab's validator", async ({
   page,
 }) => {
-  await page.addInitScript((row) => {
-    const key = "dolly.sessions.cache.v3";
-    localStorage.setItem(key, JSON.stringify({ rows: [row], version: 40, activeCount: 1 }));
-    const other = [{ ...row, title: "Other tab" }];
-    localStorage.setItem("dolly.sessions.cache.v1", JSON.stringify(other));
-    localStorage.setItem("dolly.sessions.version.v1", "41");
-    const get = Storage.prototype.getItem;
-    Storage.prototype.getItem = function (name) {
-      const result = get.call(this, name);
+  const otherTitle = "Other tab";
+  const noOtherTitle = await watchUnexpectedTitle(page, otherTitle);
 
-      if (name === key) {
-        Storage.prototype.getItem = get;
-        localStorage.setItem(key, JSON.stringify({ rows: other, version: 41, activeCount: 1 }));
-      }
+  await page.addInitScript(
+    ({ row, otherTitle }) => {
+      const key = "dolly.sessions.cache.v3";
+      localStorage.setItem(key, JSON.stringify({ rows: [row], version: 40, activeCount: 1 }));
+      const get = Storage.prototype.getItem;
+      Storage.prototype.getItem = function (name) {
+        const result = get.call(this, name);
 
-      return result;
-    };
-  }, task);
+        if (name === key) {
+          Storage.prototype.getItem = get;
+          const other = [{ ...row, title: otherTitle }];
+          localStorage.setItem(key, JSON.stringify({ rows: other, version: 41, activeCount: 1 }));
+          localStorage.setItem("dolly.sessions.cache.v1", JSON.stringify(other));
+          localStorage.setItem("dolly.sessions.version.v1", "41");
+        }
+
+        return result;
+      };
+    },
+    { row: task, otherTitle },
+  );
   const validators: (string | undefined)[] = [];
   await page.route("**/api/sessions?scope=active", (route) => {
     validators.push(route.request().headers()["if-none-match"]);
@@ -827,7 +910,8 @@ test("new and legacy writers cannot pair one tab's body with another tab's valid
   await page.goto("/");
   await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
   expect(validators).toEqual(['"40:active"']);
-  expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.version.v1"))).toBeNull();
+  await noOtherTitle();
+  expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.version.v1"))).toBe("41");
 });
 
 for (const entry of [
