@@ -15740,21 +15740,25 @@ export class Agent extends DurableObject<Env> {
     id: ConversationId,
     state: WorkspaceState | null | undefined,
   ): Promise<ExecuteOptions["reviewRestriction"]> {
-    const origin =
-      this.adopted?.conversation === id
-        ? await this.sessionOriginAtRoot(id)
-        : await this.sessionOrigin(id);
+    const target = state?.reviewTarget;
 
-    if (origin?.kind !== "github" || !origin.review) return undefined;
-    const repository = state?.reviewTarget?.repository ?? null;
+    if (!target) {
+      const origin =
+        this.adopted?.conversation === id
+          ? await this.sessionOriginAtRoot(id)
+          : await this.sessionOrigin(id);
+
+      return origin?.kind === "github" && origin.review ? { repository: null } : undefined;
+    }
+
+    const { repository } = target;
 
     if (
-      repository &&
-      (await Effect.runPromise(
+      await Effect.runPromise(
         Effect.flatMap(GitHub, (github) => github.reviewedRepositoryIsNonPublic(repository)).pipe(
           Effect.provide(this.services),
         ),
-      ).catch(() => false))
+      ).catch(() => false)
     )
       return undefined;
 
