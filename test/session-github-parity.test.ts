@@ -8,6 +8,7 @@ import {
   runInDurableObject,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { GitHubThreads, githubThreadKey } from "../src/github-inbox";
@@ -16,6 +17,8 @@ import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
 import { Snapshot } from "../src/transcript";
 import { SavedSession } from "../src/session-contracts";
+import { parsePublicId } from "../src/session-id";
+import { sessionOriginKey } from "../src/session-origin";
 import { Sandbox } from "../src/sandbox";
 import { Papercuts } from "../src/papercuts";
 import { ConversationWorkspace, selectRepository } from "../src/workspace";
@@ -1214,6 +1217,20 @@ const workspaceCall = (action: string, repository?: string): ScopeCall => ({
   args: repository === undefined ? { action } : { action, repository },
 });
 
+function mockFixtureCheckout() {
+  vi.spyOn(Sandbox.prototype, "prepareSettled").mockImplementation(
+    async ({ repository, ref, branch }) => ({
+      prepared: {
+        repository,
+        ref,
+        branch,
+        setup: { state: "ready", updatedAt: 0 },
+        restored: undefined,
+      },
+    }),
+  );
+}
+
 const fixturePapercut = "Fixture setup did not create a local directory";
 const done = "Fixture calls finished";
 
@@ -1527,17 +1544,7 @@ for (const hosted of [false, true]) {
   it(`keeps workspace and papercuts scoped after a review session resumes [${label}]`, async () => {
     const fixture = scopeGitHub();
 
-    vi.spyOn(Sandbox.prototype, "prepareSettled").mockImplementation(
-      async ({ repository, ref, branch }) => ({
-        prepared: {
-          repository,
-          ref,
-          branch,
-          setup: { state: "ready", updatedAt: 0 },
-          restored: undefined,
-        },
-      }),
-    );
+    mockFixtureCheckout();
     await setupScope(fixture, hosted);
     scopeScript(fixture, []);
 
@@ -1771,7 +1778,7 @@ for (const visibility of ["private", "internal", "unspecified", "unavailable"])
     }
   }, 60_000);
 
-for (const kind of ["web", "automation"])
+for (const kind of ["web", "automation", "read-only automation", "ask worker"])
   it(`keeps approved repositories available to ordinary ${kind} sessions`, async () => {
     const fixture = scopeGitHub();
 
@@ -1796,9 +1803,31 @@ for (const kind of ["web", "automation"])
         return { id: home.publicId, hosted: false };
       }
 
+      if (kind === "ask worker") {
+        const parent = await owner().createSession({
+          workspace: { repository: REPOSITORY, ref: "main" },
+        });
+
+        if (!("id" in parent)) throw new Error("Expected an owner session");
+
+        const worker = await owner().spawnChild(parent.id, {
+          content: "Run the fixture checks",
+          mode: "ask",
+          requestId: crypto.randomUUID(),
+        });
+
+        if (worker === undefined || !("id" in worker)) throw new Error("Expected an ask worker");
+
+        return { id: worker.id, hosted: false };
+      }
+
       const created = await automationApi("", "POST", {
         name: "Ordinary fixture",
         prompt: "Run the fixture checks",
+        ...(kind === "read-only automation" && {
+          readOnly: true,
+          workspace: { repository: REPOSITORY },
+        }),
       });
 
       expect(created.status).toBe(201);
@@ -1813,7 +1842,25 @@ for (const kind of ["web", "automation"])
       return { id: sessionId, hosted: false };
     };
 
-    const results = await scopeResults(await start(), calls.length);
+    const self = await start();
+    const results = await scopeResults(self, calls.length);
+
+    const workspace = await runInDurableObject(owner(), async (agent) => {
+      const conversation = await Effect.runPromise(agent["conversation"](self.id));
+
+      if (Option.isNone(conversation)) throw new Error("Expected a fixture conversation");
+
+      return agent["harness"].snapshot(
+        ConversationWorkspace,
+        conversation.value.id,
+        BACKGROUND_CONTEXT,
+      );
+    });
+
+    expect(workspace?.reviewTarget).toBeUndefined();
+
+    if (kind === "read-only automation" || kind === "ask worker")
+      expect(workspace?.config?.readOnly).toBe(true);
 
     expect(reply(results[0])).toMatchObject({ ok: true });
     expect(results[0]?.text).toContain(`Fixture file in ${PRIVATE_REPO}`);
@@ -1826,3 +1873,124 @@ for (const kind of ["web", "automation"])
       total: expect.any(Number),
     });
   }, 60_000);
+
+for (const hosted of [false, true]) {
+  const label = hosted ? "session object" : "owner object";
+
+  it(`scopes an automatic review by its saved review target [${label}]`, async () => {
+    const fixture = scopeGitHub();
+
+    mockFixtureCheckout();
+    await setupScope(fixture, hosted);
+    scopeScript(fixture, []);
+
+    const self = await deliverScopeReview();
+
+    expect(self.hosted).toBe(hosted);
+    await scopeResults(self, 0);
+
+    const saved = await inReviewWorkspace(self, async (harness, id) => {
+      if (hosted)
+        await harness.commit(async (tx) => {
+          const doc = await tx.doc(ConversationWorkspace, id);
+
+          if (doc.config === null) throw new Error("Expected a saved workspace");
+
+          delete doc.config.readOnly;
+          delete doc.readOnly;
+        }, BACKGROUND_CONTEXT);
+
+      return {
+        id,
+        workspace: await harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT),
+      };
+    });
+
+    expect(saved.workspace?.reviewTarget).toEqual({ repository: REPOSITORY, number: 8, sha });
+
+    const key = githubThreadKey({
+      kind: "review",
+      installationId: 7,
+      repository: REPOSITORY,
+      number: 8,
+      sender: "trusted",
+      sha,
+    });
+
+    if (hosted) {
+      expect(saved.workspace?.readOnly).toBeUndefined();
+      expect(saved.workspace?.config?.readOnly).toBeUndefined();
+
+      const publicId = parsePublicId(self.id);
+
+      if (publicId === undefined) throw new Error("Expected a public session ID");
+
+      await runInDurableObject(hostingId(self.id, true), async (agent, state) => {
+        const adopted = agent["adopted"];
+
+        if (adopted?.thread === undefined) throw new Error("Expected a recorded review thread");
+
+        const { thread, ...record } = adopted;
+
+        expect(thread).toBe(key);
+        await state.storage.put("session-home:adopted", record);
+      });
+      await runInDurableObject(owner(), (_, state) =>
+        state.storage.delete(sessionOriginKey(publicId)),
+      );
+    }
+
+    await runInDurableObject(owner(), (agent) =>
+      agent["harness"].commit(async (tx) => {
+        const state = await tx.doc(GitHubThreads);
+
+        expect(state.threads[key]).toBeDefined();
+        delete state.threads[key];
+      }, BACKGROUND_CONTEXT),
+    );
+    await abortAllDurableObjects();
+
+    const calls = [
+      fileCall(PRIVATE_REPO),
+      workspaceCall("checkout", PUBLIC_REPO),
+      gitHubCall("repositories"),
+      workspaceCall("repositories"),
+      { name: "papercuts", args: { action: "list" } },
+      pullCall("read_pull_request"),
+    ];
+
+    const windows = scopeScript(fixture, calls);
+    const stub = hostingId(self.id, hosted);
+
+    expect(
+      await stub.prompt(self.id, "Continue from the saved review target", crypto.randomUUID()),
+    ).toBeDefined();
+
+    const results = await scopeResults(self, calls.length);
+
+    expect.soft(windows).toHaveLength(calls.length);
+    refused(results[0]);
+    refused(results[1]);
+    refused(results[4]);
+    verifyNoOtherContent(windows[0] ?? [], fixture, PRIVATE_REPO);
+    verifyNoOtherContent(windows[1] ?? [], fixture, PUBLIC_REPO);
+
+    for (const index of [2, 3]) {
+      expect.soft(results[index]?.isError).toBe(false);
+      expect.soft(results[index]?.text).toContain(REPOSITORY);
+
+      for (const other of ALL_INSTALLED.filter((name) => name !== REPOSITORY))
+        expect.soft(results[index]?.text.toLowerCase()).not.toContain(other);
+    }
+
+    expect.soft(reply(results[5])).toMatchObject({ ok: true });
+    expect.soft(results[5]?.text).toContain("Adds the feature flag");
+    expect
+      .soft(
+        await runInDurableObject(stub, (agent) =>
+          agent["harness"].snapshot(ConversationWorkspace, saved.id, BACKGROUND_CONTEXT),
+        ),
+      )
+      .toEqual(saved.workspace);
+  }, 60_000);
+}
