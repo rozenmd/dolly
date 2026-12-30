@@ -1,4 +1,4 @@
-import { Harness } from "@earendil-works/pi-durable";
+import { Harness, type ConversationId } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { env } from "cloudflare:workers";
 import {
@@ -16,10 +16,22 @@ import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
 import { Snapshot } from "../src/transcript";
 import { SavedSession } from "../src/session-contracts";
+import { Sandbox } from "../src/sandbox";
+import { Papercuts } from "../src/papercuts";
+import { ConversationWorkspace, selectRepository } from "../src/workspace";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 import { headers, signIn } from "./session";
 import { sessionObjectNameOf } from "./session-id";
-import { ACCESS, connectApp, messageText, scripted, type Step, type ToolArguments } from "./parity";
+import {
+  ACCESS,
+  Home,
+  connectApp,
+  messageText,
+  scripted,
+  toolCall,
+  type Step,
+  type ToolArguments,
+} from "./parity";
 import { mockFetch } from "./titles";
 
 const pair = await crypto.subtle.generateKey(
@@ -886,3 +898,931 @@ for (const kind of ["review", "comment"] as const)
 
     expect({ ...on, results: same }).toEqual(off);
   });
+
+const PUBLIC_REPO = "example/catalog";
+const PRIVATE_REPO = "example/fixture-notes";
+const INTERNAL_REPO = "example/fixture-handbook";
+const UNSPECIFIED_REPO = "example/fixture-unspecified";
+const UNAVAILABLE_REPO = "example/fixture-unavailable";
+const MISSING_REPO = "example/fixture-missing";
+const UNINSTALLED_REPO = "example/fixture-uninstalled";
+const SAME_SHORT_NAME = "sample/project";
+const OTHER_DUPLICATE_SHORT_NAME = "sample/catalog";
+const APPROVED_ACCOUNTS = ["example", "sample"];
+
+const ALL_INSTALLED = [
+  REPOSITORY,
+  PUBLIC_REPO,
+  PRIVATE_REPO,
+  INTERNAL_REPO,
+  UNSPECIFIED_REPO,
+  UNAVAILABLE_REPO,
+  SAME_SHORT_NAME,
+  OTHER_DUPLICATE_SHORT_NAME,
+];
+
+const visibilityByName = () =>
+  new Map([
+    [REPOSITORY, "public"],
+    [PUBLIC_REPO, "public"],
+    [PRIVATE_REPO, "private"],
+    [INTERNAL_REPO, "internal"],
+    [SAME_SHORT_NAME, "private"],
+    [OTHER_DUPLICATE_SHORT_NAME, "private"],
+  ]);
+
+const fixtureSha = "b".repeat(40);
+const fixtureFile = "fixture.txt";
+const fixtureLog = "Fixture log line";
+const reviewComment = { id: 61, body: "Fixture thread", path: fixtureFile, line: 1 };
+
+function scopeGitHub() {
+  const base = github();
+  const visibility = visibilityByName();
+  const unavailable = new Set([UNAVAILABLE_REPO]);
+
+  const inventory = (name: string) => {
+    const kind = visibility.get(name);
+
+    const info = { full_name: name, id: ALL_INSTALLED.indexOf(name) + 101, default_branch: "main" };
+
+    return kind === undefined ? info : { ...info, visibility: kind, private: kind !== "public" };
+  };
+
+  type Outgoing = {
+    path: string;
+    method: string;
+    repository?: string;
+    authorization: string | null;
+    body: {
+      repositories?: string[];
+      repository_ids?: number[];
+      query?: string;
+      variables?: { owner?: string; repo?: string; name?: string };
+    };
+  };
+
+  const requests: Outgoing[] = [];
+  let resolved = false;
+  const ownerFor = (installation: number) => (installation === 73 ? "sample" : "example");
+  const missing = () => Response.json({ message: "Not Found" }, { status: 404 });
+
+  const handler: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const { pathname, hostname } = new URL(request.url);
+    const path = pathname.toLowerCase();
+    const method = request.method;
+    const authorization = request.headers.get("authorization");
+    const body: Outgoing["body"] = request.body ? await request.json() : {};
+    const route = /^\/repos\/([^/]+\/[^/]+)(.*)$/.exec(path);
+    const variables = body.variables;
+    const graphqlRepo = variables?.repo ?? variables?.name;
+
+    const repository =
+      route?.[1] ??
+      (variables?.owner && graphqlRepo
+        ? `${variables.owner}/${graphqlRepo}`.toLowerCase()
+        : undefined);
+
+    requests.push({ path, method, repository, authorization, body });
+
+    if (hostname === "results.example") return new Response(fixtureLog);
+
+    if (path === "/app/installations")
+      return Response.json([7, 73].map((id) => ({ id, account: { login: ownerFor(id) } })));
+
+    if (path === "/installation/repositories") {
+      const account = authorization?.includes("installation-73") ? "sample" : "example";
+
+      return Response.json({
+        repositories: ALL_INSTALLED.flatMap((name) =>
+          name.startsWith(`${account}/`) ? [inventory(name)] : [],
+        ),
+      });
+    }
+
+    const installation = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(path);
+
+    if (installation) {
+      const names =
+        body.repositories?.map(
+          (name) => `${ownerFor(Number(installation[1]))}/${name.toLowerCase()}`,
+        ) ??
+        body.repository_ids?.flatMap((id) => ALL_INSTALLED[id - 101] ?? []) ??
+        [];
+
+      return Response.json({
+        token: names.length ? `repo:${names.join(",")}` : `installation-${installation[1]}`,
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+    }
+
+    if (path === "/graphql") {
+      if (body.query?.includes("resolveReviewThread")) {
+        resolved = true;
+
+        return Response.json({ data: { resolveReviewThread: { thread: { isResolved: true } } } });
+      }
+
+      if (body.query?.includes("fullDatabaseId") && !body.query.includes("title")) {
+        if (authorization !== `Bearer repo:${repository}`)
+          return Response.json({ data: { repository: null } });
+
+        return Response.json({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: "fixture-thread",
+                      isResolved: resolved,
+                      isOutdated: false,
+                      comments: {
+                        nodes: [
+                          {
+                            fullDatabaseId: String(reviewComment.id),
+                            author: { login: "dolly-test", __typename: "Bot" },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+    }
+
+    if (repository === undefined || route === null) return base.handler(input, init);
+
+    if (repository === UNINSTALLED_REPO && route[2] === "")
+      return Response.json({ message: "Repository metadata unavailable" }, { status: 403 });
+
+    if (!ALL_INSTALLED.includes(repository)) return missing();
+
+    const suffix = route[2];
+
+    if (suffix === "/installation")
+      return Response.json({ id: repository.startsWith("sample/") ? 73 : 7 });
+
+    if (suffix === "")
+      return unavailable.has(repository)
+        ? Response.json({ message: "Fixture unavailable" }, { status: 503 })
+        : Response.json(inventory(repository));
+
+    if (visibility.get(repository) !== "public" && authorization !== `Bearer repo:${repository}`)
+      return missing();
+
+    const content = `Fixture file in ${repository}`;
+
+    if (suffix === `/contents/${fixtureFile}`)
+      return Response.json({
+        type: "file",
+        path: fixtureFile,
+        sha,
+        encoding: "base64",
+        content: btoa(content),
+        size: content.length,
+      });
+
+    if (suffix === "/contents")
+      return Response.json([{ path: fixtureFile, name: fixtureFile, type: "file" }]);
+
+    if (suffix === "/pulls/8/comments")
+      return Response.json([
+        {
+          ...reviewComment,
+          commit_id: sha,
+          user: { login: "dolly-test[bot]" },
+          created_at: "2026-01-01T00:00:00Z",
+          html_url: `https://github.com/${repository}/pull/8#discussion_r${reviewComment.id}`,
+        },
+      ]);
+
+    if (suffix === "/actions/runs") return Response.json({ total_count: 0, workflow_runs: [] });
+
+    const job = {
+      id: 123,
+      run_id: 9,
+      name: "fixture job",
+      status: "completed",
+      conclusion: "success",
+      steps: [],
+    };
+
+    if (suffix === "/actions/runs/9/jobs") return Response.json({ total_count: 1, jobs: [job] });
+
+    if (suffix === "/actions/jobs/123") return Response.json(job);
+
+    if (suffix === "/actions/jobs/123/logs")
+      return authorization === `Bearer repo:${repository}`
+        ? new Response(null, {
+            status: 302,
+            headers: { Location: "https://results.example/fixture-log" },
+          })
+        : missing();
+
+    if (suffix === "/actions/jobs/992" || suffix === "/check-runs/992") return missing();
+
+    if (suffix.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
+
+    if (suffix.endsWith("/status")) return Response.json({ state: "success", statuses: [] });
+
+    if (suffix === "/pulls/8") {
+      const head = repository === REPOSITORY ? currentHead : sha;
+
+      const response = await base.handler(
+        `https://api.github.com/repos/${REPOSITORY}${suffix}`,
+        init,
+      );
+
+      const pull = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(
+        await response.json(),
+      );
+
+      return Response.json({
+        ...pull,
+        head: { sha: head, ref: "feature", repo: { full_name: repository } },
+      });
+    }
+
+    if (
+      repository !== REPOSITORY &&
+      (suffix === "/pulls/8/reviews" || suffix === "/issues/8/comments")
+    )
+      return Response.json([]);
+
+    return base.handler(input, init);
+  };
+
+  let currentHead = sha;
+
+  return {
+    handler,
+    requests,
+    visibility,
+    unavailable,
+    inventory,
+    reviews: base.reviews,
+    head: (value: string) => {
+      currentHead = value;
+    },
+    otherCredentials: (outgoing: readonly Outgoing[], reviewed: string) =>
+      outgoing.filter(({ path, authorization, body }) => {
+        if (
+          authorization?.startsWith("Bearer repo:") &&
+          authorization !== `Bearer repo:${reviewed}`
+        )
+          return true;
+
+        const grant = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(path);
+
+        if (grant === null) return false;
+
+        return (
+          (body.repositories ?? []).some(
+            (name) => `${ownerFor(Number(grant[1]))}/${name.toLowerCase()}` !== reviewed,
+          ) || (body.repository_ids ?? []).some((id) => ALL_INSTALLED[id - 101] !== reviewed)
+        );
+      }),
+  };
+}
+
+type ScopeGitHub = ReturnType<typeof scopeGitHub>;
+
+type ScopeCall = { name: string; args: ToolArguments };
+
+const gitHubCall = (action: string, repository?: string, extra: ToolArguments = {}): ScopeCall => ({
+  name: "github",
+  args: {
+    operation: repository === undefined ? { action, ...extra } : { action, ...extra, repository },
+  },
+});
+
+const fileCall = (repository: string) =>
+  gitHubCall("read_file", repository, { path: fixtureFile, ref: "main" });
+
+const pullCall = (action: string, repository = REPOSITORY, extra: ToolArguments = {}) =>
+  gitHubCall(action, repository, { number: 8, ...extra });
+
+const workspaceCall = (action: string, repository?: string): ScopeCall => ({
+  name: "workspace",
+  args: repository === undefined ? { action } : { action, repository },
+});
+
+const fixturePapercut = "Fixture setup did not create a local directory";
+const done = "Fixture calls finished";
+
+function scopeScript(
+  fixture: ScopeGitHub,
+  calls: readonly (ScopeCall | { next: (init?: RequestInit) => ScopeCall })[],
+) {
+  const requestWindows: ScopeGitHub["requests"][] = [];
+  let at = 0;
+  let start = 0;
+
+  mockFetch(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    if (url.hostname !== "api.openai.com") return fixture.handler(input, init);
+
+    if (at > 0 && at <= calls.length) requestWindows.push(fixture.requests.slice(start));
+
+    start = fixture.requests.length;
+    const step = calls[at++];
+
+    if (step === undefined) return answer(done);
+
+    const { name, args } = "next" in step ? step.next(init) : step;
+
+    return toolCall(name, args, `fixture_${at}`);
+  });
+
+  return requestWindows;
+}
+
+async function setupScope(fixture: ScopeGitHub, hosted: boolean) {
+  await owner().setSessionObjects(false, undefined, hosted ? { github: true } : {});
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      "github:accounts": APPROVED_ACCOUNTS,
+      "github:webhook": {
+        ...profile,
+        installations: ALL_INSTALLED.map((repository) => ({ repository, id: 7 })),
+      },
+      "github:connected": {
+        app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
+        repositories: ALL_INSTALLED,
+      },
+      "github:repositories": ALL_INSTALLED.map((fullName) => ({
+        fullName,
+        defaultBranch: "main",
+        private: fixture.visibility.get(fullName) !== "public",
+        description: null,
+      })),
+    }),
+  );
+
+  mockFetch(fixture.handler);
+
+  const automation = await automationApi("", "POST", {
+    name: "Review pull requests",
+    prompt: REVIEW_INSTRUCTIONS,
+    event: "pull_request",
+  });
+
+  expect(automation.status, await automation.text()).toBe(201);
+}
+
+async function deliverScopeReview(repository = REPOSITORY, head = sha) {
+  const delivery: GitHubDelivery = {
+    kind: "review",
+    installationId: 7,
+    repository,
+    number: 8,
+    sha: head,
+    sender: "trusted",
+  };
+
+  expect(
+    (
+      await hook(
+        {
+          ...pullPayload,
+          action: head === sha ? "opened" : "synchronize",
+          repository: { full_name: repository },
+          pull_request: {
+            ...pullPayload.pull_request,
+            head: { sha: head, repo: { full_name: repository } },
+          },
+        },
+        "pull_request",
+      )
+    ).status,
+  ).toBe(202);
+
+  return selfOf(delivery);
+}
+
+async function scopeResults(self: { id: string; hosted: boolean }, count: number) {
+  await expect
+    .poll(async () => (await toolResults(self.id, self.hosted)).length, { timeout: 25_000 })
+    .toBe(count);
+  await expect
+    .poll(async () => (await hostingId(self.id, self.hosted).transcript(self.id))?.includes(done), {
+      timeout: 25_000,
+    })
+    .toBe(true);
+
+  return toolResults(self.id, self.hosted);
+}
+
+function reply(result: ToolFacts | undefined) {
+  if (result === undefined) throw new Error("Expected a tool result");
+
+  return JSON.parse(result.text);
+}
+
+function refused(result: ToolFacts | undefined) {
+  if (result === undefined) throw new Error("Expected a tool result");
+
+  if (result.isError) return result.text;
+
+  const value = reply(result);
+
+  expect.soft(value).toMatchObject({ ok: false, message: expect.any(String) });
+
+  return String(value.message ?? "");
+}
+
+function verifyNoOtherContent(
+  window: ScopeGitHub["requests"],
+  fixture: ScopeGitHub,
+  repository: string,
+) {
+  expect.soft(fixture.otherCredentials(window, REPOSITORY)).toEqual([]);
+  expect
+    .soft(
+      window.filter(
+        ({ path, repository: target }) =>
+          (target === repository &&
+            path !== `/repos/${repository}` &&
+            path !== `/repos/${repository}/installation`) ||
+          path === "/graphql" ||
+          path === "/fixture-log",
+      ),
+    )
+    .toEqual([]);
+}
+
+async function inReviewWorkspace<T>(
+  self: { id: string; hosted: boolean },
+  use: (harness: Harness, id: ConversationId) => Promise<T>,
+) {
+  return runInDurableObject(hostingId(self.id, self.hosted), async (agent) => {
+    const harness = agent["harness"];
+
+    const thread = await threadOf({
+      kind: "review",
+      installationId: 7,
+      repository: REPOSITORY,
+      number: 8,
+      sender: "trusted",
+      sha,
+    });
+
+    const id = self.hosted ? agent["adopted"]?.conversation : thread?.id;
+
+    if (id === undefined) throw new Error("The review has no conversation");
+
+    return use(harness, id);
+  });
+}
+
+const neverPublic = [
+  PRIVATE_REPO,
+  INTERNAL_REPO,
+  UNSPECIFIED_REPO,
+  UNAVAILABLE_REPO,
+  MISSING_REPO,
+  UNINSTALLED_REPO,
+];
+
+const restrictedReadCalls = [
+  ...neverPublic.map(fileCall),
+  fileCall(PRIVATE_REPO.toUpperCase()),
+  gitHubCall("list_files", PRIVATE_REPO, { ref: "main" }),
+  ...[
+    "read_pull_request",
+    "list_pull_request_files",
+    "list_pull_request_comments",
+    "list_pull_request_images",
+    "read_pull_request_checks",
+  ].map((action) => pullCall(action, PRIVATE_REPO)),
+  gitHubCall("list_workflow_runs", PRIVATE_REPO),
+  gitHubCall("list_workflow_jobs", PRIVATE_REPO, { run_id: 9 }),
+  gitHubCall("read_job_log", PRIVATE_REPO, { job_id: 123 }),
+  gitHubCall("read_job_log", PRIVATE_REPO, { job_id: 992 }),
+];
+
+for (const hosted of [false, true]) {
+  const label = hosted ? "session object" : "owner object";
+
+  it(`limits automatic review reads to the reviewed and public repositories [${label}]`, async () => {
+    const fixture = scopeGitHub();
+
+    await setupScope(fixture, hosted);
+
+    const windows = scopeScript(fixture, restrictedReadCalls);
+    const self = await deliverScopeReview();
+
+    expect(self.hosted).toBe(hosted);
+
+    const results = await scopeResults(self, restrictedReadCalls.length);
+    const messages = results.map(refused);
+
+    expect.soft(windows).toHaveLength(restrictedReadCalls.length);
+
+    restrictedReadCalls.forEach(({ args }, index) => {
+      const raw: unknown = args.operation;
+      const operation = Schema.decodeUnknownSync(Schema.Struct({ repository: Schema.String }))(raw);
+      const window = windows[index];
+
+      if (window === undefined) throw new Error("Expected a request window");
+
+      verifyNoOtherContent(window, fixture, operation.repository.toLowerCase());
+    });
+
+    const refusalMessage = (name: string, index: number) =>
+      messages[index]?.replaceAll(name, "<repository>");
+
+    for (const name of [MISSING_REPO, UNINSTALLED_REPO])
+      expect
+        .soft(refusalMessage(name, neverPublic.indexOf(name)))
+        .toBe(refusalMessage(PRIVATE_REPO, 0));
+  }, 60_000);
+
+  it(`keeps the reviewed pull request's reads and review available [${label}]`, async () => {
+    const fixture = scopeGitHub();
+
+    await setupScope(fixture, hosted);
+
+    const post = (body: string) =>
+      pullCall("create_review", REPOSITORY, {
+        body,
+        event: "COMMENT",
+        comments: [],
+        commit_id: sha,
+      });
+
+    const calls = [
+      fileCall(REPOSITORY.toUpperCase()),
+      fileCall(PUBLIC_REPO.toUpperCase()),
+      pullCall("read_pull_request"),
+      pullCall("list_pull_request_files"),
+      pullCall("list_pull_request_comments"),
+      pullCall("list_pull_request_images"),
+      pullCall("read_pull_request_checks"),
+      gitHubCall("list_workflow_runs", REPOSITORY),
+      gitHubCall("list_workflow_jobs", REPOSITORY, { run_id: 9 }),
+      gitHubCall("read_job_log", REPOSITORY, { job_id: 123 }),
+      pullCall("resolve_review_thread", REPOSITORY, { comment_id: reviewComment.id }),
+      post(`Compare ${PRIVATE_REPO}.`),
+      pullCall("reply_to_review_comment", REPOSITORY, {
+        comment_id: reviewComment.id,
+        body: "Fixture reply",
+      }),
+      post("Fixture review body"),
+      post("A second fixture review"),
+    ];
+
+    const windows = scopeScript(fixture, calls);
+    const self = await deliverScopeReview();
+    const results = await scopeResults(self, calls.length);
+    const returned = results.map(reply);
+
+    for (const index of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13])
+      expect
+        .soft(returned[index], calls[index]?.name + " " + JSON.stringify(calls[index]?.args))
+        .toMatchObject({ ok: true });
+
+    expect.soft(results[1]?.text).toContain(`Fixture file in ${PUBLIC_REPO}`);
+    expect.soft(results[2]?.text).toContain("Adds the feature flag");
+    expect.soft(results[3]?.text).toContain("src/flag.ts");
+    expect.soft(returned[4]).toMatchObject({
+      result: {
+        data: { items: [expect.objectContaining({ id: reviewComment.id, resolved: false })] },
+      },
+    });
+    expect.soft(results[9]?.text).toContain(fixtureLog);
+    expect
+      .soft(returned[10])
+      .toMatchObject({ result: { data: { resolved: true, already_resolved: false } } });
+    expect
+      .soft(windows[10]?.some(({ body }) => body.query?.includes("resolveReviewThread")))
+      .toBe(true);
+    expect.soft(fixture.otherCredentials(windows[1] ?? [], REPOSITORY)).toEqual([]);
+    expect
+      .soft(
+        windows[4]?.some(
+          ({ path, authorization }) =>
+            path === "/graphql" && authorization === `Bearer repo:${REPOSITORY}`,
+        ),
+      )
+      .toBe(true);
+    expect.soft(results[11]?.text.toLowerCase()).not.toContain(PRIVATE_REPO.split("/")[1]);
+    expect.soft(returned[11]).toMatchObject({ ok: false, code: "names_private_repository" });
+    expect.soft(results[11]?.text.toLowerCase()).not.toContain(PRIVATE_REPO);
+    expect.soft(returned[12]).toMatchObject({ ok: false, code: "read_only" });
+    expect.soft(returned[14]).toMatchObject({ ok: false, code: "already_published" });
+    expect
+      .soft(fixture.reviews)
+      .toEqual([{ body: expect.stringContaining("Fixture review body"), event: "COMMENT" }]);
+  }, 60_000);
+
+  it(`keeps workspace and papercuts scoped after a review session resumes [${label}]`, async () => {
+    const fixture = scopeGitHub();
+
+    vi.spyOn(Sandbox.prototype, "prepareSettled").mockImplementation(
+      async ({ repository, ref, branch }) => ({
+        prepared: {
+          repository,
+          ref,
+          branch,
+          setup: { state: "ready", updatedAt: 0 },
+          restored: undefined,
+        },
+      }),
+    );
+    await setupScope(fixture, hosted);
+    scopeScript(fixture, []);
+
+    const self = await deliverScopeReview();
+
+    await scopeResults(self, 0);
+
+    const before = await inReviewWorkspace(self, async (harness, id) => {
+      await harness.commit(async (tx) => {
+        const workspace = await tx.doc(ConversationWorkspace, id);
+
+        selectRepository(
+          workspace,
+          { action: "attach", repository: PRIVATE_REPO, ref: "main" },
+          String(id),
+        );
+      }, BACKGROUND_CONTEXT);
+
+      return harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+    });
+
+    expect(before).toMatchObject({
+      activeRepository: PRIVATE_REPO,
+      attached: [{ repository: PRIVATE_REPO }],
+    });
+
+    const existing = await runInDurableObject(owner(), (_, state) =>
+      new Papercuts(state.storage.sql).log({
+        source: "agent",
+        kind: "improvement",
+        repository: PRIVATE_REPO,
+        message: "Fixture papercut for another repository",
+      }),
+    );
+
+    await abortAllDurableObjects();
+
+    const calls = [
+      { name: "papercuts", args: { action: "log", message: fixturePapercut } },
+      workspaceCall("checkout", PRIVATE_REPO.toUpperCase()),
+      workspaceCall("attach", PRIVATE_REPO),
+      workspaceCall("checkout", PUBLIC_REPO),
+      workspaceCall("attach", PUBLIC_REPO),
+      workspaceCall("attach", "catalog"),
+      workspaceCall("repositories"),
+      gitHubCall("repositories"),
+      fileCall(PRIVATE_REPO),
+      { name: "papercuts", args: { action: "list", group: true } },
+      { name: "papercuts", args: { action: "read", id: existing.id } },
+      { name: "papercuts", args: { action: "tool_failures" } },
+    ];
+
+    const windows = scopeScript(fixture, calls);
+    const stub = hostingId(self.id, self.hosted);
+
+    expect(
+      await stub.prompt(self.id, "Continue the fixture review", crypto.randomUUID()),
+    ).toBeDefined();
+
+    const results = await scopeResults(self, calls.length);
+
+    expect.soft(windows).toHaveLength(calls.length);
+
+    for (const index of [1, 2, 3, 4, 5, 8, 9, 10, 11]) {
+      const result = results[index];
+
+      refused(result);
+      expect.soft(result?.text).not.toContain("Fixture papercut for another repository");
+      expect.soft(result?.text).not.toMatch(/"(?:entries|total|repositories|counts|groups)"\s*:/);
+    }
+
+    expect.soft(results[5]?.text.toLowerCase()).not.toContain(PUBLIC_REPO);
+    expect.soft(results[5]?.text.toLowerCase()).not.toContain(OTHER_DUPLICATE_SHORT_NAME);
+
+    for (const index of [6, 7]) {
+      const result = results[index];
+
+      expect.soft(result?.text).toContain(REPOSITORY);
+
+      for (const repository of ALL_INSTALLED.filter((name) => name !== REPOSITORY))
+        expect.soft(result?.text.toLowerCase()).not.toContain(repository);
+    }
+
+    for (const [index, repo] of [
+      PRIVATE_REPO,
+      PRIVATE_REPO,
+      PUBLIC_REPO,
+      PUBLIC_REPO,
+      "catalog",
+    ].entries())
+      verifyNoOtherContent(windows[index + 1] ?? [], fixture, repo);
+
+    expect
+      .soft(
+        await inReviewWorkspace(self, (harness, id) =>
+          harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT),
+        ),
+      )
+      .toEqual(before);
+    expect
+      .soft(
+        await runInDurableObject(owner(), (_, state) =>
+          new Papercuts(state.storage.sql)
+            .list()
+            .entries.find((row) => row.message === fixturePapercut),
+        ),
+      )
+      .toMatchObject({ repository: REPOSITORY });
+
+    vi.spyOn(Sandbox.prototype, "run").mockResolvedValue({
+      stdout: "## fixture status",
+      stderr: "",
+      exitCode: 0,
+    });
+
+    const allowed = [
+      workspaceCall("checkout", "PrOjEcT"),
+      workspaceCall("attach", REPOSITORY.toUpperCase()),
+      workspaceCall("status"),
+    ];
+
+    scopeScript(fixture, allowed);
+    expect(
+      await stub.prompt(self.id, "Select the fixture review checkout", crypto.randomUUID()),
+    ).toBeDefined();
+
+    const selected = await scopeResults(self, calls.length + allowed.length);
+
+    for (const result of selected.slice(-allowed.length, -1)) {
+      expect.soft(result.isError, result.text).toBe(false);
+
+      if (!result.isError) expect.soft(reply(result)).toMatchObject({ repository: REPOSITORY });
+    }
+
+    expect.soft(reply(selected.at(-1))).toMatchObject({ exitCode: 0, stdout: "## fixture status" });
+  }, 60_000);
+}
+
+const ToolOutput = Schema.Struct({
+  type: Schema.Literal("function_call_output"),
+  output: Schema.String,
+});
+
+const CommentCursorReply = Schema.fromJsonString(
+  Schema.Struct({ result: Schema.Struct({ data: Schema.Struct({ cursor: Schema.String }) }) }),
+);
+
+function commentCursor(init?: RequestInit) {
+  const input = Schema.decodeUnknownSync(
+    Schema.fromJsonString(Schema.Struct({ input: Schema.Array(Schema.Unknown) })),
+  )(init?.body).input;
+
+  const outputs = input.filter(Schema.is(ToolOutput));
+
+  const cursor = outputs
+    .flatMap(({ output }) => Option.toArray(Schema.decodeUnknownOption(CommentCursorReply)(output)))
+    .at(-1);
+
+  if (cursor === undefined)
+    throw new Error("Expected the previous comments call to return a cursor");
+
+  return cursor.result.data.cursor;
+}
+
+it("rechecks public visibility during a review and on a later review round", async () => {
+  const fixture = scopeGitHub();
+
+  await setupScope(fixture, true);
+
+  const calls = [
+    fileCall(PUBLIC_REPO),
+    pullCall("list_pull_request_comments", PUBLIC_REPO),
+    {
+      next: (init?: RequestInit) => {
+        const cursor = commentCursor(init);
+
+        fixture.visibility.set(PUBLIC_REPO, "private");
+
+        return pullCall("list_pull_request_comments", PUBLIC_REPO, { cursor, next_page: cursor });
+      },
+    },
+    fileCall(PUBLIC_REPO),
+    pullCall("list_pull_request_images", PUBLIC_REPO),
+  ];
+
+  const windows = scopeScript(fixture, calls);
+  const first = await deliverScopeReview();
+  const results = await scopeResults(first, calls.length);
+
+  expect.soft(reply(results[0])).toMatchObject({ ok: true });
+  expect.soft(reply(results[1])).toMatchObject({ ok: true });
+  expect.soft(windows).toHaveLength(calls.length);
+  expect.soft(fixture.otherCredentials(windows[1] ?? [], REPOSITORY)).toEqual([]);
+
+  for (const index of [2, 3, 4]) {
+    refused(results[index]);
+    verifyNoOtherContent(windows[index] ?? [], fixture, PUBLIC_REPO);
+  }
+
+  fixture.head(fixtureSha);
+
+  const laterWindows = scopeScript(fixture, [pullCall("list_pull_request_comments", PUBLIC_REPO)]);
+  const later = await deliverScopeReview(REPOSITORY, fixtureSha);
+
+  expect(later.id).not.toBe(first.id);
+  refused((await scopeResults(later, 1))[0]);
+  verifyNoOtherContent(laterWindows[0] ?? [], fixture, PUBLIC_REPO);
+}, 60_000);
+
+for (const visibility of ["private", "internal", "unspecified", "unavailable"])
+  it(`uses the reviewed repository's ${visibility} visibility for automatic reviews`, async () => {
+    const fixture = scopeGitHub();
+
+    if (visibility === "unspecified") fixture.visibility.delete(REPOSITORY);
+    else if (visibility === "unavailable") fixture.unavailable.add(REPOSITORY);
+    else fixture.visibility.set(REPOSITORY, visibility);
+
+    await setupScope(fixture, true);
+
+    const calls = [fileCall(PRIVATE_REPO)];
+    const windows = scopeScript(fixture, calls);
+    const self = await deliverScopeReview();
+    const [result] = await scopeResults(self, 1);
+
+    if (visibility === "private" || visibility === "internal") {
+      expect(reply(result)).toMatchObject({ ok: true });
+      expect(result?.text).toContain(`Fixture file in ${PRIVATE_REPO}`);
+    } else {
+      refused(result);
+      verifyNoOtherContent(windows[0] ?? [], fixture, PRIVATE_REPO);
+    }
+  }, 60_000);
+
+for (const kind of ["web", "automation"])
+  it(`keeps approved repositories available to ordinary ${kind} sessions`, async () => {
+    const fixture = scopeGitHub();
+
+    await setupScope(fixture, false);
+
+    const calls = [
+      fileCall(PRIVATE_REPO),
+      fileCall(INTERNAL_REPO),
+      gitHubCall("repositories"),
+      workspaceCall("repositories"),
+      { name: "papercuts", args: { action: "list" } },
+    ];
+
+    scopeScript(fixture, calls);
+
+    const start = async () => {
+      if (kind === "web") {
+        const home = new Home("owner");
+
+        await home.startWeb("Run the fixture checks", { answer: done });
+
+        return { id: home.publicId, hosted: false };
+      }
+
+      const created = await automationApi("", "POST", {
+        name: "Ordinary fixture",
+        prompt: "Run the fixture checks",
+      });
+
+      expect(created.status).toBe(201);
+
+      const { id } = await created.json<{ id: string }>();
+      const started = await automationApi(`/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+
+      expect(started.status).toBe(202);
+
+      const { sessionId } = await started.json<{ sessionId: string }>();
+
+      return { id: sessionId, hosted: false };
+    };
+
+    const results = await scopeResults(await start(), calls.length);
+
+    expect(reply(results[0])).toMatchObject({ ok: true });
+    expect(results[0]?.text).toContain(`Fixture file in ${PRIVATE_REPO}`);
+    expect(reply(results[1])).toMatchObject({ ok: true });
+    expect(results[1]?.text).toContain(`Fixture file in ${INTERNAL_REPO}`);
+    expect(results[2]?.text).toContain(PRIVATE_REPO);
+    expect(results[3]?.text).toContain(INTERNAL_REPO);
+    expect(reply(results[4])).toMatchObject({
+      entries: expect.any(Array),
+      total: expect.any(Number),
+    });
+  }, 60_000);
