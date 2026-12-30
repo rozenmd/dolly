@@ -48,7 +48,6 @@ import {
   queueFromSnapshot,
   historyPage,
   promptIndex,
-  readSessions,
   readSessionCache,
   isListVersion,
   sessionRow,
@@ -96,9 +95,7 @@ import { workspaceMain, workspaceOf, workspaceRows, workspaceTabs } from "./lib/
 
 const QueuedEdit = Schema.fromJsonString(Schema.Struct({ content: Schema.String }));
 
-const cacheStorageKey = "dolly.sessions.cache.v2";
-const legacyRowsKey = "dolly.sessions.cache.v1";
-const legacyVersionKey = "dolly.sessions.version.v1";
+const cacheStorageKey = "dolly.sessions.cache.v3";
 
 type ActiveProof = { version: number; activeCount: number };
 
@@ -407,10 +404,14 @@ export function WorkspaceApp() {
     }
 
     try {
+      localStorage.removeItem("dolly.sessions.cache.v2");
+      localStorage.removeItem("dolly.sessions.cache.v1");
+      localStorage.removeItem("dolly.sessions.version.v1");
+
       const serialized = localStorage.getItem(cacheStorageKey);
       const entry = serialized === null ? undefined : readSessionCache(serialized);
 
-      const cached = entry?.rows ?? readSessions(localStorage.getItem(legacyRowsKey) ?? "[]");
+      const cached = entry?.rows ?? [];
       activeProof.current = entry?.proof;
       sessionVersionRef.current = entry?.proof?.version;
 
@@ -445,8 +446,6 @@ export function WorkspaceApp() {
 
         if (cached.some((item) => item.id === last)) setRemembered(last);
       }
-
-      localStorage.removeItem(legacyVersionKey);
 
       if (serialized !== null && (!entry || entry.invalidVersion))
         localStorage.removeItem(cacheStorageKey);
@@ -974,7 +973,6 @@ export function WorkspaceApp() {
 
     try {
       localStorage.setItem(cacheStorageKey, JSON.stringify({ rows: next, ...activeProof.current }));
-      localStorage.removeItem(legacyRowsKey);
     } catch {
       activeProof.current = undefined;
 
