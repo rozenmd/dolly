@@ -10,6 +10,7 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { claudeProvider } from "../src/anthropic";
 import { AutomationDoc } from "../src/automations";
+import { Children } from "../src/coordination";
 import type { SessionMetadata } from "../src/model-defaults";
 import { headers, signIn } from "./session";
 import { sessionObjectNameOf } from "./session-id";
@@ -402,6 +403,56 @@ it("runs an HTTP child pinned to the old Opus id on 5.6", async () => {
   expect(child.model).toBe(opus);
   await sentTo("Run the HTTP pinned child", opus);
 });
+
+it.each(["owner-local", "remote"])(
+  "replays a %s child request recorded on Opus 5.5 without loosening the content guard",
+  async (placement) => {
+    const parent = await create(luna);
+    const remote = placement === "remote";
+    await owner().setSessionObjects(remote);
+
+    const path = `/sessions/${parent.id}/children`;
+    const requestId = crypto.randomUUID();
+    const request = { content: "Start the replay fixture once", requestId, model: opus };
+    const child = await checked<Session>(await api(path, "POST", request), 202);
+    sessions.push(child.id);
+
+    expect(await owner().homeOf(child.id)).toBe(remote ? sessionObjectNameOf(child.id) : undefined);
+    await expect
+      .poll(async () => JSON.stringify(await transcript(child.id)))
+      .toContain("Claude finished");
+
+    await runInDurableObject(owner(), async (agent, state) => {
+      const conversation = await state.storage.get<ConversationId>(`session:${parent.id}`);
+
+      if (!conversation) throw new Error("Missing replay fixture parent conversation");
+
+      await agent["harness"].commit(async (tx) => {
+        const record = (await tx.doc(Children, conversation)).children[requestId];
+
+        if (!record) throw new Error("Missing replay fixture child record");
+        expect(record.model).toBe(opus);
+        record.model = oldOpus;
+      }, BACKGROUND_CONTEXT);
+    });
+
+    for (const model of [opus, oldOpus]) {
+      const replay = await checked<Session>(await api(path, "POST", { ...request, model }), 202);
+      expect(replay.id).toBe(child.id);
+    }
+
+    const conflict = await checked(
+      await api(path, "POST", { ...request, content: "Different work" }),
+      409,
+    );
+
+    expect(conflict).toEqual({ error: "requestId already used with different content or model" });
+    expect(await checked(await api(path), 200)).toMatchObject({
+      total: 1,
+      children: [{ id: child.id }],
+    });
+  },
+);
 
 it("continues a saved pinned child on 5.6 when its stored agent model is 5.5", async () => {
   await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
