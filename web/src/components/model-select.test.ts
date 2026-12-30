@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vite-plus/test";
-import { SUBSCRIPTION_MODELS, modelName, shortModelName } from "./model-select";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { ModelPicker, SUBSCRIPTION_MODELS, modelName, shortModelName } from "./model-select";
 
 const CHATGPT = "ChatGPT subscription";
 const CLAUDE = "Claude subscription";
@@ -36,6 +38,25 @@ describe("the model menu's subscription choices", () => {
     expect(SUBSCRIPTION_MODELS[0]).toMatchObject({ value: "", label: "Default" });
     expect(
       SUBSCRIPTION_MODELS.filter((option) => option.group === CLAUDE).map((option) => option.value),
-    ).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"]);
+    ).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-fable-5-2"]);
   });
+});
+
+it("preserves the historical Opus 5.5 label but shows Opus 5.6 for a saved picker choice", () => {
+  const saved = "claude-opus-5-5";
+
+  expect(modelName(saved)).toBe("Claude Opus 5.5");
+  expect(shortModelName(saved)).toBe("Opus 5.5");
+
+  const picker = renderToStaticMarkup(
+    createElement(ModelPicker, { value: saved, onChange: vi.fn() }),
+  );
+
+  expect(picker).toContain("<span>Claude Opus 5.6</span>");
+  expect(SUBSCRIPTION_MODELS).toContainEqual({
+    group: CLAUDE,
+    value: "claude-opus-5-6",
+    label: "Claude Opus 5.6",
+  });
+  expect(SUBSCRIPTION_MODELS.map((option) => option.value)).not.toContain("claude-opus-5-5");
 });

@@ -257,8 +257,13 @@ export class SignInGuard {
     return socketHostName(this.kind, this.ctx.id.name);
   }
 
-  send(sockets: readonly WebSocket[], body: string, options: { frame?: boolean } = {}): void {
-    for (const group of this.groups(sockets)) this.deliver(group, body, options.frame === true);
+  send(
+    sockets: readonly WebSocket[],
+    body: string,
+    options: { frame?: boolean; onSent?: (signInIoMs: number) => void } = {},
+  ): void {
+    for (const group of this.groups(sockets))
+      this.deliver(group, body, options.frame === true, options.onSent);
   }
 
   private groups(sockets: readonly WebSocket[]): Group[] {
@@ -275,14 +280,21 @@ export class SignInGuard {
     return [...open].map(([sid, group]) => ({ sid, sockets: group }));
   }
 
-  private deliver(group: Group, body: string, frame: boolean): void {
+  private deliver(
+    group: Group,
+    body: string,
+    frame: boolean,
+    onSent?: (signInIoMs: number) => void,
+  ): void {
     const key = group.sid ?? "";
     const prior = this.chains.get(key) ?? Promise.resolve();
 
     const next = prior.then(async () => {
+      const signInStartedAt = onSent !== undefined && group.sid !== undefined ? Date.now() : null;
       const deliverable = await this.deliverable(group, frame);
 
       const now = this.observeClock();
+      const signInIoMs = signInStartedAt === null ? 0 : Math.max(0, now - signInStartedAt);
 
       for (const socket of deliverable) {
         if (group.sid !== undefined && !this.isFresh(socket, now)) {
@@ -292,6 +304,8 @@ export class SignInGuard {
 
         try {
           socket.send(body);
+
+          if (onSent !== undefined && socket.readyState === WebSocket.OPEN) onSent(signInIoMs);
         } catch {}
       }
     });

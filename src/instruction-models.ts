@@ -1,3 +1,4 @@
+import { canonicalModel } from "./model-aliases";
 import {
   createAssistantMessageEventStream,
   type Api,
@@ -125,6 +126,7 @@ export class InstructionRequests {
 
     return {
       ...compatible,
+      getModel: (provider, id) => compatible.getModel(provider, canonicalModel(id)),
       streamSimple: (model, context, options) => {
         const first = context.messages[0];
         const approval = first && this.approvals.get(first);

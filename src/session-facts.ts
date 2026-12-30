@@ -1,5 +1,5 @@
 import { pullRow, pullSummaryKey, rowWithPull, type CachedPullSummary } from "./pull-summary";
-import type { SavedSession, SessionScope } from "./session-contracts";
+import { currentSessionModels, type SavedSession, type SessionScope } from "./session-contracts";
 import { sessionDirKey, type SessionDirRecord } from "./session-directory";
 import type { PublicSessionId } from "./session-id";
 import type { SessionLineage, SessionListCounts } from "./session-list";
@@ -72,7 +72,7 @@ export function remoteRow(facts: RowFacts, parentId?: string): SavedSession {
   if (parentId === undefined) delete row.parentId;
   else row.parentId = parentId;
 
-  return row;
+  return currentSessionModels(row);
 }
 
 export type RowOrigin = {

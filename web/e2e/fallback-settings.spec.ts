@@ -223,7 +223,7 @@ for (const viewport of [
     await expect(page.locator("#fallback-model")).toHaveText(/None/);
 
     await page.locator("#fallback-model").click();
-    await page.getByRole("option", { name: "Claude Opus 5.5" }).click();
+    await page.getByRole("option", { name: "Claude Opus 5.6" }).click();
     await expect(
       page.getByText("Sessions move onto it when their model runs out of usage or can't run"),
     ).toBeVisible();
@@ -237,15 +237,15 @@ for (const viewport of [
     await expect
       .poll(() => value.changes)
       .toEqual([
-        { fallbackModel: "claude-opus-5-5" },
+        { fallbackModel: "claude-opus-5-6" },
         { fallbackThinkingLevel: "low" },
         { fallbackSpeed: "fast" },
       ]);
 
     await page.reload();
 
-    await expect(page.locator("#fallback-model")).toHaveAttribute("data-value", "claude-opus-5-5");
-    await expect(page.locator("#fallback-model")).toHaveText(/Claude Opus 5\.5/);
+    await expect(page.locator("#fallback-model")).toHaveAttribute("data-value", "claude-opus-5-6");
+    await expect(page.locator("#fallback-model")).toHaveText(/Claude Opus 5\.6/);
     await expect(page.locator("#fallback-effort")).toHaveAttribute("data-value", "low");
     await expect(page.locator("#fallback-effort")).toHaveText(/Low/);
     await expect(page.locator("#fallback-speed")).toHaveAttribute("data-value", "fast");
@@ -301,13 +301,13 @@ for (const viewport of [
     await expect.poll(() => menuBox(page)).toEqual({ inside: true });
 
     await page.locator("[data-row='workers-fallback-model']").click();
-    const opus = page.getByRole("option", { name: "Claude Opus 5.5" });
+    const opus = page.getByRole("option", { name: "Claude Opus 5.6" });
     await opus.click();
     await expect(opus).toHaveAttribute("aria-selected", "true");
 
     await page.keyboard.press("Escape");
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(
-      /Fallback\s*Claude Opus 5\.5/,
+      /Fallback\s*Claude Opus 5\.6/,
     );
     await page.locator("[data-row='workers-fallback-effort']").click();
     await page.getByRole("option", { name: "Low" }).click();
@@ -315,13 +315,13 @@ for (const viewport of [
     await expect
       .poll(() => value.workerChanges)
       .toEqual([
-        { id: "orch", body: { workerFallbackModel: "claude-opus-5-5" } },
+        { id: "orch", body: { workerFallbackModel: "claude-opus-5-6" } },
         { id: "orch", body: { workerFallbackThinkingLevel: "low" } },
       ]);
 
     await page.keyboard.press("Escape");
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(
-      /Fallback\s*Claude Opus 5\.5/,
+      /Fallback\s*Claude Opus 5\.6/,
     );
     await expect(page.locator("[data-row='workers-fallback-effort']")).toHaveText(
       /Fallback effort\s*Low/,
@@ -343,7 +343,7 @@ test("restores the previous fallback selection in the open list when a worker ch
 }) => {
   const value = server();
   const rejection = Promise.withResolvers<void>();
-  value.worker.workerFallbackModel = "claude-opus-5-5";
+  value.worker.workerFallbackModel = "claude-opus-5-6";
   value.rejectWorkerChange = rejection.promise;
 
   await routeApi(page, value);
@@ -352,7 +352,7 @@ test("restores the previous fallback selection in the open list when a worker ch
   await page.locator("[data-row='workers-fallback-model']").click();
 
   const list = page.getByRole("listbox", { name: "Workers fallback model" });
-  const previous = list.getByRole("option", { name: "Claude Opus 5.5", exact: true });
+  const previous = list.getByRole("option", { name: "Claude Opus 5.6", exact: true });
   const next = list.getByRole("option", { name: "None", exact: true });
   await expect(previous).toHaveAttribute("aria-selected", "true");
 

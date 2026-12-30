@@ -1,8 +1,12 @@
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
+import { canonicalModel } from "./model-aliases";
 import { WorkspaceInput } from "./workspace";
 import { ScopeDescription } from "./session-contracts";
 import { SPEEDS } from "./model-capabilities";
 import { GO_CATALOG, OPENCODE_GO_FALLBACK_ID, OPENCODE_GO_PREFIX } from "./opencode-go-catalog";
+
+export { canonicalModel };
 
 export const openaiIds = [
   "gpt-6.3-astra",
@@ -22,7 +26,7 @@ export const openaiIds = [
 export const OpenAIModel = Schema.Literals(openaiIds);
 
 const anthropicIds = [
-  "claude-opus-5-5",
+  "claude-opus-5-6",
   "claude-fable-5-2",
   "claude-sonnet-5-5",
   "claude-haiku-5-5",
@@ -39,6 +43,16 @@ export const opencodeGoIds = opencodeGoCatalogIds.map((id) => `${OPENCODE_GO_PRE
 export const OpenCodeGoModel = Schema.Literals(opencodeGoIds);
 
 export const SessionModel = Schema.Union([OpenAIModel, AnthropicModel, OpenCodeGoModel]);
+
+export const modelInput = <S extends typeof SessionModel | typeof AnthropicModel>(catalogue: S) =>
+  Schema.String.pipe(
+    Schema.decodeTo(catalogue, {
+      decode: SchemaGetter.transform(canonicalModel),
+      encode: SchemaGetter.transform((id: string) => id),
+    }),
+  );
+
+export const SessionModelInput = modelInput(SessionModel);
 export const DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5";
 export const DEFAULT_OPENAI_MODEL = "gpt-6-luna";
 
@@ -87,12 +101,12 @@ export const DEFAULT_SPEED: Speed = "standard";
 export const DEFAULT_AUTO_FALLBACK = true;
 
 export const DefaultModelSetting = Schema.Struct({
-  model: Schema.optional(Schema.NullOr(SessionModel)),
+  model: Schema.optional(Schema.NullOr(SessionModelInput)),
   thinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   speed: Schema.optional(Schema.NullOr(Speed)),
   autoFallback: Schema.optional(Schema.NullOr(Schema.Boolean)),
 
-  fallbackModel: Schema.optional(Schema.NullOr(SessionModel)),
+  fallbackModel: Schema.optional(Schema.NullOr(SessionModelInput)),
   fallbackThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   fallbackSpeed: Schema.optional(Schema.NullOr(Speed)),
 }).check(
@@ -104,16 +118,16 @@ export const DefaultModelSetting = Schema.Struct({
 );
 
 export const SessionSettings = Schema.Struct({
-  model: Schema.optional(SessionModel),
+  model: Schema.optional(SessionModelInput),
   thinkingLevel: Schema.optional(ThinkingLevel),
   speed: Schema.optional(Speed),
   autoFallback: Schema.optional(Schema.Boolean),
-  workerModel: Schema.optional(Schema.NullOr(SessionModel)),
+  workerModel: Schema.optional(Schema.NullOr(SessionModelInput)),
   workerThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   workerSpeed: Schema.optional(Schema.NullOr(Speed)),
   workerAutoFallback: Schema.optional(Schema.NullOr(Schema.Boolean)),
 
-  workerFallbackModel: Schema.optional(Schema.NullOr(SessionModel)),
+  workerFallbackModel: Schema.optional(Schema.NullOr(SessionModelInput)),
   workerFallbackThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   workerFallbackSpeed: Schema.optional(Schema.NullOr(Speed)),
 }).check(
@@ -125,18 +139,18 @@ export const SessionSettings = Schema.Struct({
 );
 
 export const NewSession = Schema.Struct({
-  model: Schema.optional(SessionModel),
+  model: Schema.optional(SessionModelInput),
   thinkingLevel: Schema.optional(ThinkingLevel),
   speed: Schema.optional(Speed),
   autoFallback: Schema.optional(Schema.Boolean),
 
-  workerModel: Schema.optional(SessionModel),
+  workerModel: Schema.optional(SessionModelInput),
 
   workerThinkingLevel: Schema.optional(ThinkingLevel),
   workerSpeed: Schema.optional(Speed),
   workerAutoFallback: Schema.optional(Schema.Boolean),
 
-  workerFallbackModel: Schema.optional(SessionModel),
+  workerFallbackModel: Schema.optional(SessionModelInput),
   workerFallbackThinkingLevel: Schema.optional(ThinkingLevel),
   workerFallbackSpeed: Schema.optional(Speed),
   workspace: Schema.optional(WorkspaceInput),
@@ -156,7 +170,7 @@ export const ChildMessage = Schema.Struct({
 
 export const ChildRequest = Schema.Struct({
   ...ChildMessage.fields,
-  model: Schema.optional(SessionModel),
+  model: Schema.optional(SessionModelInput),
   mode: Schema.optional(Schema.Literals(["ask", "code", "scratch"])),
   repo: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(201))),
   branch: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))),

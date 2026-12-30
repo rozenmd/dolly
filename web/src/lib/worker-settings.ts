@@ -1,3 +1,4 @@
+import { canonicalModel } from "../../../src/model-aliases";
 import { normalizeEffort, type Speed } from "../../../src/model-capabilities";
 
 export type Connected = { openai: boolean | null; anthropic: boolean };
@@ -54,7 +55,7 @@ export function resolveWorkers(
   connected: Connected,
   go: readonly { id: string }[],
 ) {
-  const model = settings.workerModel ?? "";
+  const model = canonicalModel(settings.workerModel ?? "");
   const resolved = model && usableWorkerModel(model, connected, go) ? model : inherited;
 
   const effort =

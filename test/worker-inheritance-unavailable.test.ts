@@ -40,7 +40,7 @@ function claudeReply(text = "Done") {
         id: "msg_claude",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -308,7 +308,7 @@ it.each([false, true])(
     expect(
       (
         await configure(parent, {
-          workerModel: "claude-opus-5-5",
+          workerModel: "claude-opus-5-6",
           workerThinkingLevel: "high",
           workerSpeed: "fast",
           workerAutoFallback: false,
@@ -340,7 +340,7 @@ it.each([false, true])(
         const value = (JSON.stringify(entry.data) ?? "").toLowerCase();
 
         return (
-          value.includes("claude-opus-5-5") &&
+          value.includes("claude-opus-5-6") &&
           value.includes("gpt-6-luna") &&
           /unavailable|can't run|connect/.test(value)
         );
@@ -422,7 +422,7 @@ it.each([false, true])(
         : claudeReply();
     });
     expect(
-      (await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status,
+      (await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" })).status,
     ).toBe(200);
     const parent = await root({ model: "gpt-6-luna" });
     const child = (await spawn(parent)).id;
@@ -440,25 +440,25 @@ it.each([false, true])(
     ).toBe(202);
     await expect
       .poll(() => listed(parent).then((s) => s.model), { timeout: 20_000 })
-      .toBe("claude-opus-5-5");
+      .toBe("claude-opus-5-6");
     await credential("openai");
-    expect((await configure(parent, { workerFallbackModel: "claude-opus-5-5" })).status).toBe(200);
+    expect((await configure(parent, { workerFallbackModel: "claude-opus-5-6" })).status).toBe(200);
     const fresh = (await spawn(parent)).id;
     await idleChild(parent, fresh);
 
     if (homed) await remoteListed(fresh);
     expect((await metadata(fresh, homed))?.fallback).toMatchObject({
       from: "gpt-6-luna",
-      to: "claude-opus-5-5",
+      to: "claude-opus-5-6",
       reason: "unavailable",
     });
     await nextTurn(parent, child);
     await expect
       .poll(() => listed(child), { timeout: 15_000 })
-      .toMatchObject({ model: "claude-opus-5-5" });
+      .toMatchObject({ model: "claude-opus-5-6" });
     expect((await metadata(child, homed))?.fallback).toMatchObject({
       from: "gpt-6-luna",
-      to: "claude-opus-5-5",
+      to: "claude-opus-5-6",
       reason: "unavailable",
     });
     await credential("openai", openai);

@@ -1059,7 +1059,7 @@ it("switches an existing session's model, refusing providers that aren't connect
   expect(await switched.json()).toEqual({ model: "gpt-6-sol", thinkingLevel: "high" });
   expect(await current()).toEqual({ model: "gpt-6-sol", thinkingLevel: "high" });
 
-  const refused = await settings({ model: "claude-opus-5-5" });
+  const refused = await settings({ model: "claude-opus-5-6" });
   expect(refused.status).toBe(409);
   expect(await refused.json()).toEqual({ error: "Connect your Claude subscription first" });
   expect((await settings({ model: "gpt-0-unknown" })).status).toBe(400);
@@ -1071,10 +1071,10 @@ it("switches an existing session's model, refusing providers that aren't connect
     await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
   });
 
-  const both = await settings({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  const both = await settings({ model: "claude-opus-5-6", thinkingLevel: "low" });
   expect(both.status).toBe(200);
   await abortAllDurableObjects();
-  expect(await current()).toEqual({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  expect(await current()).toEqual({ model: "claude-opus-5-6", thinkingLevel: "low" });
 });
 
 it("keeps a compaction summary out of the rail's prompt index", async () => {

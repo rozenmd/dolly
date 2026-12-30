@@ -44,7 +44,14 @@ import {
   workspaceConfig,
   type WorkspaceState,
 } from "./workspace";
-import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
+import {
+  DEFAULT_THINKING_LEVEL,
+  SessionModel,
+  SessionModelInput,
+  canonicalModel,
+  modelProvider,
+  type Speed,
+} from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
 import { attempt, isMissingRpcMessage, OperationError } from "./operations";
 import {
@@ -124,7 +131,7 @@ async function currentModel(harness: Harness, id: ConversationId): Promise<strin
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    return await Promise.race([
+    const model = await Promise.race([
       harness
         .conversation(id, BACKGROUND_CONTEXT)
         .then(
@@ -134,6 +141,8 @@ async function currentModel(harness: Harness, id: ConversationId): Promise<strin
         timer = setTimeout(() => resolve(undefined), 3_000);
       }),
     ]);
+
+    return model === undefined ? undefined : canonicalModel(model);
   } catch {
     return undefined;
   } finally {
@@ -662,7 +671,7 @@ export function resolveWorkerSettings(
   own: Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback"> | undefined,
   requestedModel?: string,
 ) {
-  const model = Schema.decodeUnknownSync(SessionModel)(
+  const model = Schema.decodeUnknownSync(SessionModelInput)(
     requestedModel ?? worker.model ?? agent.model?.modelId,
   );
 
@@ -1193,7 +1202,7 @@ export class Coordination {
     if (!input.prompt.trim())
       return { ok: false, error: "Need a prompt to spawn a task." } satisfies SpawnResult;
 
-    const toolModel = input.model ?? undefined;
+    const toolModel = input.model == null ? undefined : canonicalModel(input.model);
     const requestedModel = owner.model ?? toolModel;
     const unavailable = this.deps.modelUnavailable;
 
@@ -1430,11 +1439,11 @@ export class Coordination {
           const existing = state.children[key];
 
           return samePrompt(existing, input.prompt, digest) &&
-            (requestedModel === undefined || existing.model === model)
+            (requestedModel === undefined || canonicalModel(existing.model) === model)
             ? {
                 ok: true,
                 taskId: String(existing.id),
-                model: existing.model,
+                model: canonicalModel(existing.model),
                 url: "",
                 createdAt: existing.createdAt ?? now,
 
@@ -1596,7 +1605,7 @@ export class Coordination {
 
         if (existing !== undefined)
           return samePrompt(existing, input.prompt, digest) &&
-            (requestedModel === undefined || existing.model === model)
+            (requestedModel === undefined || canonicalModel(existing.model) === model)
             ? { state: "recorded", existing: { ...existing } }
             : { state: "refused", error: "requestId already used with different content or model" };
 
@@ -1624,7 +1633,7 @@ export class Coordination {
       return {
         ok: true,
         taskId: refOf(existing),
-        model: existing.model,
+        model: canonicalModel(existing.model),
         url: yield* Effect.promise(() => this.link(refOf(existing))),
         createdAt: existing.createdAt ?? now,
         ...(isRemote(existing) && { remote: true as const }),
@@ -1692,11 +1701,11 @@ export class Coordination {
 
         if (concurrent !== undefined)
           return samePrompt(concurrent, input.prompt, digest) &&
-            (requestedModel === undefined || concurrent.model === model)
+            (requestedModel === undefined || canonicalModel(concurrent.model) === model)
             ? {
                 ok: true,
                 taskId: refOf(concurrent),
-                model: concurrent.model,
+                model: canonicalModel(concurrent.model),
                 url: "",
                 createdAt: concurrent.createdAt ?? now,
                 ...(isRemote(concurrent) && { remote: true as const }),
@@ -2090,16 +2099,16 @@ export class Coordination {
     const current = yield* attempt("children.models", () =>
       Promise.all(
         shown.map(async (child) => {
-          if (!isLocal(child))
-            return (
-              remoteStates.get(refOf(child))?.model ||
-              `${child.model} (spawn model; current unknown)`
-            );
+          if (!isLocal(child)) {
+            const model = remoteStates.get(refOf(child))?.model;
+
+            return model ? canonicalModel(model) : `${child.model} (spawn model; current unknown)`;
+          }
 
           const conversation = await this.harness.conversation(child.id, BACKGROUND_CONTEXT);
           const agent = conversation && (await conversation.agent(BACKGROUND_CONTEXT));
 
-          return agent?.model?.modelId ?? child.model;
+          return canonicalModel(agent?.model?.modelId ?? child.model);
         }),
       ),
     );
@@ -2117,7 +2126,7 @@ export class Coordination {
     return {
       children: shown.map((child, index) => ({
         id: refOf(child),
-        model: current[index] ?? child.model,
+        model: current[index] ?? canonicalModel(child.model),
         title: titles[index] ?? UNTITLED_TASK,
         mode: child.mode ?? "code",
         state: stateOf(child),
@@ -2196,7 +2205,7 @@ export class Coordination {
     const meta = [
       working ? "running" : "idle",
       ...(reached.child?.mode ? [reached.child.mode] : []),
-      ...(model ? [model] : []),
+      ...(model ? [canonicalModel(model)] : []),
       ...(workspace?.config ? [`branch ${workspace.config.branch}`] : []),
       ...(parent !== undefined ? [`child of ${parent}`] : []),
       ...(reached.child?.createdAt ? [`createdAt=${iso(reached.child.createdAt)}`] : []),
@@ -2221,10 +2230,18 @@ export class Coordination {
 
     const named = child === undefined ? (status.title ?? "") : await this.titleOfRecord(child);
 
+    const model = status.model;
+
     const meta = [
       status.state,
       ...(child?.mode ? [child.mode] : []),
-      ...(child ? [status.model ?? `${child.model} (spawn model; current unknown)`] : []),
+      ...(child
+        ? [
+            model === undefined
+              ? `${child.model} (spawn model; current unknown)`
+              : canonicalModel(model),
+          ]
+        : []),
       ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
     ];
 

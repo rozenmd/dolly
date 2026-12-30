@@ -663,6 +663,28 @@ function captureInstructionRefusals() {
     warn.mock.calls.filter(([line]) => String(line).includes("instruction_request_refused"));
 }
 
+function expectStorageRefusal(
+  refusals: unknown[][],
+  reason: "storage_transient_exhausted" | "storage_read_error",
+  attempts: instructions.InstructionReadDiagnostics["attempts"],
+  elapsedMs?: number,
+) {
+  expect(refusals).toEqual([[expect.any(String)]]);
+  const row: unknown = JSON.parse(String(refusals[0]?.[0]));
+
+  expect(row).toEqual({
+    event: "instruction_request_refused",
+    reason,
+    storageRead: {
+      attempts,
+      attemptCount: attempts.length,
+      elapsedMs: elapsedMs ?? expect.any(Number),
+    },
+  });
+
+  return row;
+}
+
 async function refusedGeneration(stub: ReturnType<typeof env.AGENT.getByName>, id: string) {
   await expect
     .poll(() =>
@@ -982,9 +1004,18 @@ it("does not retry or send a model request when a failed R2 read spends the retr
   await finished(id, INSTRUCTIONS_UNAVAILABLE, 8_000);
   expect(attempts).toBe(1);
   expect(requests).toHaveLength(0);
-  expect(refusals()).toEqual([
-    ['{"event":"instruction_request_refused","reason":"storage_transient_exhausted"}'],
+
+  const row = expectStorageRefusal(refusals(), "storage_transient_exhausted", [
+    { name: "Error", message: instructionGetError().message },
   ]);
+
+  const timing = Schema.decodeUnknownSync(
+    Schema.Struct({
+      storageRead: Schema.Struct({ elapsedMs: Schema.Number }),
+    }),
+  )(row);
+
+  expect(timing.storageRead.elapsedMs).toBeGreaterThanOrEqual(2_000);
 });
 
 it("reloads an R2 head when its body read fails and sends the instructions once", async () => {
@@ -1025,7 +1056,7 @@ it("reloads an R2 head when its body read fails and sends the instructions once"
   expect(refusals()).toEqual([]);
 });
 
-it.each(["storage", "forbidden", "schema", "etag", "absent"] as const)(
+it.each(["storage", "forbidden", "non-Error", "schema", "etag", "absent"] as const)(
   "distinguishes an unreadable R2 instruction head from an absent one (%s)",
   async (failure) => {
     const id = await claudeSession();
@@ -1045,6 +1076,19 @@ it.each(["storage", "forbidden", "schema", "etag", "absent"] as const)(
     const refusals = captureInstructionRefusals();
     let attempts = 0;
 
+    const statusError = (attempt: number) => ({
+      name: "R2Error",
+      message: `Service unavailable (attempt ${attempt})`,
+      status: 503,
+      code: 10058,
+    });
+
+    const safeMessage =
+      "Forbidden for [redacted instruction key] and [redacted instruction key]; password=[redacted] ";
+
+    const padding = "extra context ".repeat(30);
+    const forbiddenName = "R2PermissionError".repeat(8);
+
     if (failure === "schema" || failure === "etag")
       await bucket.put(PREFLIGHT_HEAD, JSON.stringify({ invalid: failure }));
 
@@ -1052,9 +1096,17 @@ it.each(["storage", "forbidden", "schema", "etag", "absent"] as const)(
       if (key !== PREFLIGHT_HEAD) return original(key, options);
       attempts++;
 
-      if (failure === "storage") throw instructionGetError();
+      if (failure === "storage") throw Object.assign(new Error(), statusError(attempts));
 
-      if (failure === "forbidden") throw new Error("R2 GET failed: 403 Forbidden");
+      if (failure === "forbidden")
+        throw Object.assign(
+          new Error(
+            `Forbidden for v1/local-fixture/AGENTS/head and v1/object-fixture/NOTES/rev/fixture-revision; password=fixture-secret ${padding}`,
+          ),
+          { name: forbiddenName, status: 403, code: "fixture-private-code" },
+        );
+
+      if (failure === "non-Error") throw { message: "fixture-private-value", status: 403 };
 
       if (failure === "etag") return original(key, { onlyIf: { etagMatches: "wrong-etag" } });
 
@@ -1075,16 +1127,31 @@ it.each(["storage", "forbidden", "schema", "etag", "absent"] as const)(
     await finished(id, INSTRUCTIONS_UNAVAILABLE);
     expect(requests).toHaveLength(1);
 
-    if (failure === "storage" || failure === "forbidden") {
+    if (failure === "storage" || failure === "forbidden" || failure === "non-Error") {
       expect(attempts).toBeGreaterThan(1);
       expect(attempts).toBeLessThanOrEqual(3);
 
       const reason = failure === "storage" ? "storage_transient_exhausted" : "storage_read_error";
 
-      expect(refusals()).toEqual([
-        [JSON.stringify({ event: "instruction_request_refused", reason })],
-      ]);
+      const summaries = Array.from({ length: attempts }, (_, index) => {
+        if (failure === "storage") return statusError(index + 1);
+
+        if (failure === "forbidden")
+          return {
+            name: "Other",
+            message: (safeMessage + padding).slice(0, 200),
+            status: 403,
+          };
+
+        return { name: "NonError" };
+      });
+
+      expectStorageRefusal(refusals(), reason, summaries);
     } else {
+      expect(refusals()).toEqual([
+        ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
+      ]);
+
       if (failure === "etag")
         expect(get.mock.calls[0]).toEqual([
           PREFLIGHT_HEAD,
@@ -2303,9 +2370,14 @@ it.each([true, false])(
     } else {
       await refusedGeneration(await agentFor(env, id), id);
       expect(requests).toHaveLength(0);
-      expect(refusals()).toEqual([
-        ['{"event":"instruction_request_refused","reason":"storage_transient_exhausted"}'],
-      ]);
+      expectStorageRefusal(
+        refusals(),
+        "storage_transient_exhausted",
+        Array.from({ length: attempts }, () => ({
+          name: "Error",
+          message: instructionGetError().message,
+        })),
+      );
     }
 
     expect(provenance.mock.calls).toEqual([[id], [id]]);
@@ -2489,9 +2561,12 @@ it("counts a compaction decline without counting the degraded effective context"
 it.each([
   ["decline", false],
   ["decline", true],
+  ["storage decline", false],
+  ["storage decline", true],
   ["summary pre", false],
   ["summary pre", true],
   ["summary post", false],
+  ["storage summary post", false],
   ["rejected lookup", true],
   ["rejected lookup", false],
 ] as const)(
@@ -2519,18 +2594,30 @@ it.each([
     let interrupted: number | undefined;
     let closed: string | undefined;
     const heads = instructions.readHeads;
-    const restart = point === "decline" || point === "summary pre";
+    const decline = point === "decline" || point === "storage decline";
+    const summaryPost = point === "summary post" || point === "storage summary post";
+    const restart = decline || point === "summary pre";
+    const storageFailure = point.startsWith("storage ");
+    const attempts = [{ name: "Error", message: "Forbidden", status: 403 }];
     let reads = 0;
 
     vi.spyOn(instructions, "readHeads").mockImplementation((...args) => {
       reads++;
 
       if (
-        (point === "decline" && (!recovers || reads === 1)) ||
+        (decline && (!recovers || reads === 1)) ||
         (point === "summary pre" && reads > 1 && (!recovers || reads === 2)) ||
-        (point === "summary post" && requests.length >= 3)
+        (summaryPost && requests.length >= 3)
       )
-        return Promise.resolve({ kind: "unavailable" });
+        return Promise.resolve(
+          storageFailure
+            ? {
+                kind: "unavailable",
+                reason: "storage_read_error",
+                storageRead: { attempts, attemptCount: 1, elapsedMs: 20 },
+              }
+            : { kind: "unavailable" },
+        );
 
       return heads(...args);
     });
@@ -2580,7 +2667,7 @@ it.each([
       return result.state.outcome;
     });
 
-    expect(requests).toHaveLength(recovers || point === "summary post" ? 3 : 2);
+    expect(requests).toHaveLength(recovers || summaryPost ? 3 : 2);
 
     if (requests.length === 3) expect(occurrences(requests[2], policy)).toBe(0);
 
@@ -2591,7 +2678,13 @@ it.each([
       });
       expect(refusals()).toEqual([]);
     } else {
-      expect(outcome.status).toBe(point === "decline" ? "completed" : "failed");
+      expect(outcome.status).toBe(decline ? "completed" : "failed");
+
+      if (storageFailure) {
+        expectStorageRefusal(refusals(), "storage_read_error", attempts, 20);
+
+        return;
+      }
 
       const reason =
         point === "rejected lookup" ? "revision_or_rpc_failure" : "storage_unavailable";
@@ -2698,7 +2791,12 @@ it.each([
   expect(refusals()).toEqual([]);
 });
 
-it.each(["pre", "post"] as const)("logs the committed deferred %s-fence refusal", async (point) => {
+const fenceRefusals = ["pre", "post", "storage-pre", "storage-post"] as const;
+
+it.each(fenceRefusals)("logs the committed deferred %s-fence refusal", async (phase) => {
+  const typed = phase.startsWith("storage-");
+  const point = phase.endsWith("pre") ? "pre" : "post";
+
   const resultFor = (
     model: Pick<AssistantMessage, "provider" | "api"> & { id: string },
   ): AssistantMessage => ({
@@ -2721,7 +2819,18 @@ it.each(["pre", "post"] as const)("logs the committed deferred %s-fence refusal"
 
   const heads = vi.spyOn(instructions, "readHeads");
 
-  const failHeads = () => heads.mockResolvedValueOnce({ kind: "unavailable" });
+  const attempts = [{ name: "Error", message: "Service unavailable", status: 503 }];
+
+  const failHeads = () =>
+    heads.mockResolvedValueOnce(
+      typed
+        ? {
+            kind: "unavailable",
+            reason: "storage_transient_exhausted",
+            storageRead: { attempts, attemptCount: 1, elapsedMs: 20 },
+          }
+        : { kind: "unavailable" },
+    );
 
   const refusals = captureInstructionRefusals();
   const calls = { stream: 0, fetch: 0, cancel: 0 };
@@ -2784,9 +2893,12 @@ it.each(["pre", "post"] as const)("logs the committed deferred %s-fence refusal"
     fetch: point === "post" ? 1 : 0,
     cancel: point === "pre" ? 1 : 0,
   });
-  expect(refusals()).toEqual([
-    ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
-  ]);
+
+  if (typed) expectStorageRefusal(refusals(), "storage_transient_exhausted", attempts, 20);
+  else
+    expect(refusals()).toEqual([
+      ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
+    ]);
 });
 
 it("reports unsupported host and caller revisions without resetting", async () => {

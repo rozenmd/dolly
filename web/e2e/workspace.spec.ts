@@ -578,7 +578,7 @@ test("one composer pill switches the session's model, effort, speed and fallback
 
   await pill.click();
   await menu.getByRole("menuitem", { name: /^Model/ }).click();
-  await page.getByRole("option", { name: "Claude Opus 5.5" }).click();
+  await page.getByRole("option", { name: "Claude Opus 5.6" }).click();
   await expect(page.getByRole("alert")).toContainText("Connect your Claude subscription first");
   await expect(pill).toHaveText("GPT-6.2 SolExtra high");
 
@@ -614,7 +614,7 @@ test("one composer pill switches the session's model, effort, speed and fallback
   expect(changes).toEqual([
     { model: "gpt-6.2-sol" },
     { thinkingLevel: "xhigh" },
-    { model: "claude-opus-5-5" },
+    { model: "claude-opus-5-6" },
     { speed: "fast" },
     { autoFallback: false },
     { thinkingLevel: "low" },

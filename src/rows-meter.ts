@@ -16,7 +16,14 @@ export type RowsKeyCounters = RowsCounters & {
   statement: string;
 };
 
-export type RowsLogLine = {
+type ObjectInstanceMarker = {
+  bootId: string;
+  instanceAgeMs: number;
+  initGateIoMs: number | null;
+  role: "owner" | "session";
+};
+
+export type RowsLogLine = Partial<ObjectInstanceMarker> & {
   event: "rows_read";
   window_s: number;
   total: RowsCounters;
@@ -263,7 +270,10 @@ export class RowsMeter {
 
   private writing: Promise<void> = Promise.resolve();
 
-  constructor(storage: DurableObjectStorage) {
+  constructor(
+    storage: DurableObjectStorage,
+    private readonly instanceMarker?: (at: number) => ObjectInstanceMarker,
+  ) {
     this.sql = this.wrapSql(storage.sql);
     this.storage = {
       sql: this.sql,
@@ -338,6 +348,7 @@ export class RowsMeter {
         calls,
         top,
         other,
+        ...this.instanceMarker?.(at),
       } satisfies RowsLogLine),
     );
 

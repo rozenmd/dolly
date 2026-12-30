@@ -202,23 +202,23 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await expect(view.locator("[data-row='workers-reset']")).toHaveAttribute("aria-disabled", "true");
   await view.locator("[data-row='workers-model']").click();
   const models = page.getByRole("listbox", { name: "Workers model" });
-  const opus = models.getByRole("option", { name: "Claude Opus 5.5", exact: true });
+  const opus = models.getByRole("option", { name: "Claude Opus 5.6", exact: true });
   await opus.click();
   await expect(pill).toHaveAttribute("aria-expanded", "true");
   await expect(opus).toHaveAttribute("aria-selected", "true");
   await expect(models).toBeFocused();
-  await expect(pill).toHaveText(/GPT-6 Sol\s*High\s*· Workers: Opus 5\.5 Medium/);
-  expect(settings).toEqual([{ id: "orch", body: { workerModel: "claude-opus-5-5" } }]);
+  await expect(pill).toHaveText(/GPT-6 Sol\s*High\s*· Workers: Opus 5\.6 Medium/);
+  expect(settings).toEqual([{ id: "orch", body: { workerModel: "claude-opus-5-6" } }]);
 
   await models.getByRole("option", { name: "Workers model", exact: true }).click();
   await view.locator("[data-row='workers-effort']").click();
   const extraHigh = page.getByRole("option", { name: "Extra high", exact: true });
   await extraHigh.click();
-  await expect(pill).toHaveText(/· Workers: Opus 5\.5 Extra high/);
+  await expect(pill).toHaveText(/· Workers: Opus 5\.6 Extra high/);
   expect(settings.at(-1)).toEqual({ id: "orch", body: { workerThinkingLevel: "xhigh" } });
   await expect(pill).toHaveAttribute(
     "aria-label",
-    "Model: GPT-6 Sol, effort: High. Workers: Claude Opus 5.5, effort: Extra high",
+    "Model: GPT-6 Sol, effort: High. Workers: Claude Opus 5.6, effort: Extra high",
   );
 
   await expect(pill).toHaveAttribute("data-model", "gpt-6-sol");
@@ -230,10 +230,10 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await expect(pill).toHaveAttribute("aria-expanded", "false");
 
   await page.reload();
-  await expect(page.locator("#session-model")).toHaveText(/· Workers: Opus 5\.5 Extra high/);
+  await expect(page.locator("#session-model")).toHaveText(/· Workers: Opus 5\.6 Extra high/);
 
   await page.locator("#session-model").click();
-  await expect(page.locator("[data-row='workers']")).toHaveText(/Opus 5\.5 Extra high/);
+  await expect(page.locator("[data-row='workers']")).toHaveText(/Opus 5\.6 Extra high/);
   await page.locator("[data-row='workers']").click();
   await page.locator("[data-row='workers-reset']").click();
   await expect(view.locator("[data-row='workers-reset']")).toHaveAttribute("aria-disabled", "true");
@@ -438,7 +438,7 @@ test("a late failed change doesn't undo a newer worker model choice", async ({ p
   await page.goto("/session/orch");
 
   const pill = page.locator("#session-model");
-  await choose(page, "#session-model", /^Model/, "Claude Opus 5.5");
+  await choose(page, "#session-model", /^Model/, "Claude Opus 5.6");
   await page.getByRole("option", { name: "GPT-6.1 Terra", exact: true }).click();
   await expect.poll(() => settings.length).toBe(2);
   await expect(pill).toHaveText(/· Workers: GPT-6\.1 Terra/);
@@ -452,11 +452,11 @@ test("a late failed change doesn't undo a newer worker model choice", async ({ p
 test("offers the efforts of the model workers get now when the saved one can't run", async ({
   page,
 }) => {
-  saved.orch = { workerModel: "claude-opus-5-5" };
+  saved.orch = { workerModel: "claude-opus-5-6" };
   await page.goto("/session/orch");
 
   const pill = page.locator("#session-model");
-  await expect(pill).toHaveText(/· Workers: Opus 5\.5/);
+  await expect(pill).toHaveText(/· Workers: Opus 5\.6/);
   await choose(page, "#session-model", /^Effort/, "None");
   await expect
     .poll(() => settings.at(-1))
@@ -464,7 +464,7 @@ test("offers the efforts of the model workers get now when the saved one can't r
       id: "orch",
       body: { workerThinkingLevel: "off" },
     });
-  await expect(pill).toHaveText(/· Workers: Opus 5\.5 None/);
+  await expect(pill).toHaveText(/· Workers: Opus 5\.6 None/);
 });
 
 test("shows an unset worker effort as the owner's default a worker really starts with", async ({
@@ -472,10 +472,10 @@ test("shows an unset worker effort as the owner's default a worker really starts
 }) => {
   claude = true;
   defaultEffort = "off";
-  saved.orch = { workerModel: "claude-opus-5-5" };
+  saved.orch = { workerModel: "claude-opus-5-6" };
   await page.goto("/session/orch");
 
-  await expect(page.locator("#session-model")).toHaveText(/· Workers: Opus 5\.5 None/);
+  await expect(page.locator("#session-model")).toHaveText(/· Workers: Opus 5\.6 None/);
 });
 
 test("fits every view of the menu on a 320px phone beside Stop and Send", async ({ page }) => {

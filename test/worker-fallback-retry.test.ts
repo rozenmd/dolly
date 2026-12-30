@@ -36,7 +36,7 @@ function claudeReply(text = "Done") {
         id: "msg_claude",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -222,7 +222,7 @@ async function busyFallback(homed: boolean) {
     (
       await configure(parent, {
         workerModel: "gpt-6-luna",
-        workerFallbackModel: "claude-opus-5-5",
+        workerFallbackModel: "claude-opus-5-6",
       })
     ).status,
   ).toBe(200);
@@ -252,7 +252,7 @@ it.each([
     const now = (initial ?? 0) + 1;
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     expect(await runDurableObjectAlarm(stub)).toBe(true);
-    expect(await listed(child)).toMatchObject({ model: "claude-opus-5-5" });
+    expect(await listed(child)).toMatchObject({ model: "claude-opus-5-6" });
     const retry = await runInDurableObject(stub, (_, state) => state.storage.get<number>(key));
     expect(retry).toBe(now + 5_000);
     release = true;
@@ -349,7 +349,7 @@ it.each([false, true])(
     await idleChild(parent, child);
     clock.mockReturnValue(now + 5_001);
     expect(await runDurableObjectAlarm(stub)).toBe(true);
-    expect(await listed(child)).toMatchObject({ model: "claude-opus-5-5" });
+    expect(await listed(child)).toMatchObject({ model: "claude-opus-5-6" });
     expect(await runInDurableObject(stub, (_, state) => state.storage.get(key))).toBe(initial);
     expect((await metadata(child, homed))?.fallback).toBeDefined();
     clock.mockReturnValue((initial ?? 0) + 1);
@@ -382,7 +382,7 @@ it.each([false, true])(
     clock.mockReturnValue(now + 5_001);
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(await runInDurableObject(stub, (_, state) => state.storage.get(key))).toBeUndefined();
-    expect(await listed(child)).toMatchObject({ model: "claude-opus-5-5" });
+    expect(await listed(child)).toMatchObject({ model: "claude-opus-5-6" });
   },
   60_000,
 );

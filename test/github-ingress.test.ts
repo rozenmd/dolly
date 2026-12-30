@@ -1181,7 +1181,7 @@ it("runs a /dolly command on the owner's default model, including a Claude one",
   const saved = await SELF.fetch("https://worker/api/settings/model", {
     method: "PUT",
     headers,
-    body: JSON.stringify({ model: "claude-opus-5-5" }),
+    body: JSON.stringify({ model: "claude-opus-5-6" }),
   });
 
   expect(saved.status).toBe(200);
@@ -1195,7 +1195,7 @@ it("runs a /dolly command on the owner's default model, including a Claude one",
   expect((await hook(command)).status).toBe(202);
   await expect.poll(() => posted, { timeout: 15_000 }).toHaveLength(1);
   expect(posted[0]).toContain("Answered by Opus");
-  expect(models).toEqual(["claude-opus-5-5"]);
+  expect(models).toEqual(["claude-opus-5-6"]);
 }, 25_000);
 
 it("runs a /dolly command with only Claude connected", async () => {
@@ -1240,7 +1240,7 @@ it("refuses a /dolly command at intake when its model can't run and auto-fallbac
         headers,
         body: JSON.stringify({
           model: "gpt-6-sol",
-          fallbackModel: "claude-opus-5-5",
+          fallbackModel: "claude-opus-5-6",
           autoFallback: false,
         }),
       })
@@ -1292,7 +1292,7 @@ it("records a command's session starting on the owner's fallback, and returns it
           id: "msg_claude",
           type: "message",
           role: "assistant",
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           content: [],
           stop_reason: null,
           stop_sequence: null,
@@ -1327,7 +1327,7 @@ it("records a command's session starting on the owner's fallback, and returns it
         headers,
         body: JSON.stringify({
           model: "gpt-6-sol",
-          fallbackModel: "claude-opus-5-5",
+          fallbackModel: "claude-opus-5-6",
           fallbackThinkingLevel: "low",
         }),
       })
@@ -1353,11 +1353,11 @@ it("records a command's session starting on the owner's fallback, and returns it
       ).json<{ id: string; model: string; thinkingLevel?: string; chief?: boolean }[]>()
     ).find((session) => !session.chief);
 
-  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("claude-opus-5-5");
+  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("claude-opus-5-6");
 
   const session = (await row())!;
 
-  expect(session).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  expect(session).toMatchObject({ model: "claude-opus-5-6", thinkingLevel: "low" });
   expect(hosts.every((host) => host === "api.anthropic.com")).toBe(true);
 
   const text = async () =>
@@ -1365,7 +1365,7 @@ it("records a command's session starting on the owner's fallback, and returns it
 
   await expect
     .poll(text, { timeout: 15_000 })
-    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+    .toContain("Switched from gpt-6-sol to claude-opus-5-6");
   expect(await text()).toContain("at low effort");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -1384,7 +1384,7 @@ it("records a command's session starting on the owner's fallback, and returns it
   now.mockRestore();
 
   await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
-  expect(await text()).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+  expect(await text()).toContain("Returned from claude-opus-5-6 to gpt-6-sol");
 }, 25_000);
 
 it("records and returns a fallback for a session in its own object, as for one owner hosts", async () => {
@@ -1418,7 +1418,7 @@ it("records and returns a fallback for a session in its own object, as for one o
           id: "msg_claude",
           type: "message",
           role: "assistant",
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           content: [],
           stop_reason: null,
           stop_sequence: null,
@@ -1453,7 +1453,7 @@ it("records and returns a fallback for a session in its own object, as for one o
         headers,
         body: JSON.stringify({
           model: "gpt-6-sol",
-          fallbackModel: "claude-opus-5-5",
+          fallbackModel: "claude-opus-5-6",
           fallbackThinkingLevel: "low",
         }),
       })
@@ -1479,11 +1479,11 @@ it("records and returns a fallback for a session in its own object, as for one o
       ).json<{ id: string; model: string; thinkingLevel?: string; chief?: boolean }[]>()
     ).find((session) => !session.chief);
 
-  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("claude-opus-5-5");
+  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("claude-opus-5-6");
 
   const session = (await row())!;
 
-  expect(session).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  expect(session).toMatchObject({ model: "claude-opus-5-6", thinkingLevel: "low" });
   expect(hosts.every((host) => host === "api.anthropic.com")).toBe(true);
 
   const text = async () =>
@@ -1491,7 +1491,7 @@ it("records and returns a fallback for a session in its own object, as for one o
 
   await expect
     .poll(text, { timeout: 15_000 })
-    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+    .toContain("Switched from gpt-6-sol to claude-opus-5-6");
   expect(await text()).toContain("at low effort");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -1510,7 +1510,7 @@ it("records and returns a fallback for a session in its own object, as for one o
   now.mockRestore();
 
   await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
-  expect(await text()).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+  expect(await text()).toContain("Returned from claude-opus-5-6 to gpt-6-sol");
 }, 25_000);
 
 it("writes no fallback record when a later command reaches a pull request that already has a session", async () => {
@@ -1545,7 +1545,7 @@ it("writes no fallback record when a later command reaches a pull request that a
           id: "msg_claude",
           type: "message",
           role: "assistant",
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           content: [],
           stop_reason: null,
           stop_sequence: null,
@@ -1578,7 +1578,7 @@ it("writes no fallback record when a later command reaches a pull request that a
       await SELF.fetch("https://worker/api/settings/model", {
         method: "PUT",
         headers,
-        body: JSON.stringify({ model: "gpt-6-sol", fallbackModel: "claude-opus-5-5" }),
+        body: JSON.stringify({ model: "gpt-6-sol", fallbackModel: "claude-opus-5-6" }),
       })
     ).status,
   ).toBe(200);
@@ -1609,7 +1609,7 @@ it("writes no fallback record when a later command reaches a pull request that a
       await SELF.fetch(`https://worker/api/sessions/${session.id}/settings`, {
         method: "PUT",
         headers,
-        body: JSON.stringify({ model: "claude-opus-5-5" }),
+        body: JSON.stringify({ model: "claude-opus-5-6" }),
       })
     ).status,
   ).toBe(200);
@@ -1646,7 +1646,7 @@ it("writes no fallback record when a later command reaches a pull request that a
   });
 
   expect(metadata?.fallback).toBeUndefined();
-  expect((await row())?.model).toBe("claude-opus-5-5");
+  expect((await row())?.model).toBe("claude-opus-5-6");
 }, 30_000);
 
 const sha = "a".repeat(40);

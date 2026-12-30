@@ -34,7 +34,7 @@ function claudeReply(text = "Done") {
         id: "msg_claude",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -312,7 +312,7 @@ it("gives a worker the model its parent is configured on, not the fallback the p
     return url.hostname === "api.openai.com" ? usageLimit() : claudeReply();
   });
 
-  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status).toBe(
+  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" })).status).toBe(
     200,
   );
 
@@ -329,7 +329,7 @@ it("gives a worker the model its parent is configured on, not the fallback the p
 
   await expect
     .poll(() => listed(parent).then((session) => session.model), { timeout: 20_000 })
-    .toBe("claude-opus-5-5");
+    .toBe("claude-opus-5-6");
 
   const child = await spawn(parent);
 
@@ -349,7 +349,7 @@ it("refuses a worker whose model can't run when auto-fallback is off, instead of
   expect(
     (
       await configure(parent, {
-        workerModel: "claude-opus-5-5",
+        workerModel: "claude-opus-5-6",
         workerFallbackModel: "gpt-6-sol",
       })
     ).status,
@@ -369,7 +369,7 @@ it("refuses a worker whose model can't run when auto-fallback is off, instead of
   expect(refused.status).not.toBe(202);
 
   const error = await refused.text();
-  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("claude-opus-5-6 can't run");
   expect(error).toContain("Auto-fallback is off");
 
   const children = await call(`/sessions/${parent}/children`);
@@ -383,7 +383,7 @@ it("refuses children when their saved worker model can't run and no worker fallb
 
   const parent = await root({ model: "gpt-6-luna" });
   expect(
-    (await configure(parent, { workerModel: "claude-opus-5-5", workerThinkingLevel: "off" }))
+    (await configure(parent, { workerModel: "claude-opus-5-6", workerThinkingLevel: "off" }))
       .status,
   ).toBe(200);
 
@@ -397,10 +397,10 @@ it("refuses children when their saved worker model can't run and no worker fallb
   });
 
   expect(refused.status).not.toBe(202);
-  expect(await refused.text()).toContain("claude-opus-5-5 can't run");
+  expect(await refused.text()).toContain("claude-opus-5-6 can't run");
 
   expect(await listed(parent)).toMatchObject({
-    workerModel: "claude-opus-5-5",
+    workerModel: "claude-opus-5-6",
     workerThinkingLevel: "high",
   });
 
@@ -430,7 +430,7 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
   expect(
     (
       await configure(parent, {
-        workerModel: "claude-opus-5-5",
+        workerModel: "claude-opus-5-6",
         workerThinkingLevel: "low",
         workerFallbackModel: "gpt-6-sol",
       })
@@ -453,10 +453,10 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
 
   const grandchild = await spawn(child.id);
 
-  expect(grandchild.model).toBe("claude-opus-5-5");
+  expect(grandchild.model).toBe("claude-opus-5-6");
 
   expect(await listed(grandchild.id)).toMatchObject({
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     thinkingLevel: "low",
   });
 }, 30_000);
@@ -483,7 +483,7 @@ it("refuses a spawn when the model its parent is configured on can't run, and st
     return url.hostname === "api.openai.com" ? usageLimit() : claudeReply();
   });
 
-  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status).toBe(
+  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" })).status).toBe(
     200,
   );
 
@@ -500,7 +500,7 @@ it("refuses a spawn when the model its parent is configured on can't run, and st
 
   await expect
     .poll(() => listed(parent).then((session) => session.model), { timeout: 20_000 })
-    .toBe("claude-opus-5-5");
+    .toBe("claude-opus-5-6");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:openai");
@@ -514,15 +514,15 @@ it("refuses a spawn when the model its parent is configured on can't run, and st
   expect(refused.status).not.toBe(202);
   expect(await refused.text()).toContain("gpt-6-luna can't run");
 
-  expect((await configure(parent, { workerFallbackModel: "claude-opus-5-5" })).status).toBe(200);
+  expect((await configure(parent, { workerFallbackModel: "claude-opus-5-6" })).status).toBe(200);
 
   const child = await spawn(parent);
 
-  expect(child.model).toBe("claude-opus-5-5");
-  expect(await listed(child.id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(child.model).toBe("claude-opus-5-6");
+  expect(await listed(child.id)).toMatchObject({ model: "claude-opus-5-6" });
   expect(await fallbackOf(child.id)).toMatchObject({
     from: "gpt-6-luna",
-    to: "claude-opus-5-5",
+    to: "claude-opus-5-6",
   });
 }, 40_000);
 

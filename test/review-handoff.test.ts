@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
+import { AutomationDoc } from "../src/automations";
 import { ReviewHandoffs } from "../src/review-handoff";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 import type { GitHubRequest } from "../src/github-contracts";
@@ -1824,7 +1825,7 @@ function claudeReply(text: string) {
         id: "msg_review",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -1952,7 +1953,7 @@ it("keeps a review automation on its own model or the owner's fallback when it r
         method: "PUT",
         headers,
         body: JSON.stringify({
-          fallbackModel: "claude-opus-5-5",
+          fallbackModel: "claude-opus-5-6",
           fallbackThinkingLevel: "low",
         }),
       })
@@ -1979,9 +1980,9 @@ it("keeps a review automation on its own model or the owner's fallback when it r
 
   await expect
     .poll(async () => (await sessionRow(second))?.model, { timeout: 20_000 })
-    .toBe("claude-opus-5-5");
+    .toBe("claude-opus-5-6");
   expect(await sessionRow(second)).toMatchObject({
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     thinkingLevel: "low",
   });
 
@@ -2018,7 +2019,7 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
         method: "PUT",
         headers,
         body: JSON.stringify({
-          fallbackModel: "claude-opus-5-5",
+          fallbackModel: "claude-opus-5-6",
           fallbackThinkingLevel: "low",
         }),
       })
@@ -2038,9 +2039,9 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
 
   await expect
     .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 20_000 })
-    .toBe("claude-opus-5-5");
+    .toBe("claude-opus-5-6");
   expect(await sessionRow(sessionId)).toMatchObject({
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     thinkingLevel: "low",
   });
   await expect
@@ -2048,7 +2049,7 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
     .toContain("Reviewed on the fallback");
   expect(hosts).toEqual(["api.anthropic.com"]);
 
-  expect(await transcript(sessionId)).toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  expect(await transcript(sessionId)).toContain("Switched from gpt-6-sol to claude-opus-5-6");
   expect(await transcript(sessionId)).toContain("at low effort");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -2069,7 +2070,7 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
   await expect
     .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 20_000 })
     .toBe("gpt-6-sol");
-  expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+  expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-6 to gpt-6-sol");
 }, 60_000);
 
 async function occurrences(stub: DurableObjectStub<Agent>, id: string, needle: string) {
@@ -2404,3 +2405,45 @@ it("keeps today's retry when a session object's refusal has no permanent flag", 
   expect(github.comments).toEqual([]);
   expect((await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced).toBeUndefined();
 }, 60_000);
+
+it("runs the PR-review automation when its stored model is still Opus 5.5", async () => {
+  await connectEveryProvider();
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const { state } = await tx.doc(AutomationDoc, reviewAutomation, null);
+
+      if (state === null) throw new Error("Missing review automation fixture");
+      state.automation.model = "claude-opus-5-5";
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const calls: string[] = [];
+  const fetch = vi.mocked(globalThis.fetch);
+  const original = fetch.getMockImplementation();
+
+  if (!original) throw new Error("The model fake is not installed");
+  fetch.mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    if (url.hostname !== "api.anthropic.com") return original(input, init);
+    const { model } = await new Response(init?.body).json<{ model: string }>();
+    calls.push(model);
+
+    return claudeReply("Reviewed on migrated Opus");
+  });
+
+  const head = "a".repeat(40);
+  github.heads["64"] = head;
+  expect(await pullRequestHook("opened", 64, head)).toBe(202);
+  await expect
+    .poll(async () => (await reviewRuns())[0]?.sessionId, { timeout: 15_000 })
+    .toBeDefined();
+  const id = (await reviewRuns())[0]!.sessionId!;
+  roots.push(id);
+
+  await expect
+    .poll(() => transcript(id), { timeout: 15_000 })
+    .toContain("Reviewed on migrated Opus");
+  expect(await sessionRow(id)).toMatchObject({ model: "claude-opus-5-6" });
+  expect(calls[0]).toBe("claude-opus-5-6");
+}, 40_000);

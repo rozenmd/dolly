@@ -70,7 +70,7 @@ function claudeReply(text: string) {
         id: "msg_claude",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -518,7 +518,7 @@ it("keeps a run on its own model or the owner's fallback when it runs out, never
   expect(
     (
       await api("/settings/model", "PUT", {
-        fallbackModel: "claude-opus-5-5",
+        fallbackModel: "claude-opus-5-6",
         fallbackThinkingLevel: "low",
       })
     ).status,
@@ -532,13 +532,13 @@ it("keeps a run on its own model or the owner's fallback when it runs out, never
 
   await expect
     .poll(() => transcript(secondSession), { timeout: 15_000 })
-    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+    .toContain("Switched from gpt-6-sol to claude-opus-5-6");
   await expect.poll(() => hosts.length, { timeout: 15_000 }).toBe(2);
   expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
 
   expect(await transcript(secondSession)).toContain("Automation finished");
   expect(await sessionRow(secondSession)).toMatchObject({
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     thinkingLevel: "low",
   });
 }, 60_000);
@@ -549,7 +549,7 @@ it("refuses a run whose automation model can't run, instead of using the owner's
   const { id } = await create({
     name: "Claude only",
     prompt: "Check the repository",
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
   });
 
   const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
@@ -558,7 +558,7 @@ it("refuses a run whose automation model can't run, instead of using the owner's
 
   const error = await run.text();
 
-  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("claude-opus-5-6 can't run");
   expect(error).toContain("Connect your Claude subscription first");
 });
 
@@ -602,7 +602,7 @@ it("starts a run only on the owner's saved fallback when its own model can't run
   expect(
     (
       await api("/settings/model", "PUT", {
-        fallbackModel: "claude-opus-5-5",
+        fallbackModel: "claude-opus-5-6",
         fallbackThinkingLevel: "low",
       })
     ).status,
@@ -621,13 +621,13 @@ it("starts a run only on the owner's saved fallback when its own model can't run
   expect(await transcript(sessionId)).toContain("Ran on the fallback");
   expect(hosts).toEqual(["api.anthropic.com"]);
   expect(await sessionRow(sessionId)).toMatchObject({
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     thinkingLevel: "low",
   });
 
   await expect
     .poll(() => transcript(sessionId), { timeout: 15_000 })
-    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+    .toContain("Switched from gpt-6-sol to claude-opus-5-6");
   expect(await transcript(sessionId)).toContain("at low effort");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -643,7 +643,7 @@ it("starts a run only on the owner's saved fallback when its own model can't run
   await expect
     .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 15_000 })
     .toBe("gpt-6-sol");
-  expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+  expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-6 to gpt-6-sol");
 }, 60_000);
 
 it("refuses an automation's fallback at the start when auto-fallback is off", async () => {
@@ -662,7 +662,7 @@ it("refuses an automation's fallback at the start when auto-fallback is off", as
   });
 
   expect(
-    (await api("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5", autoFallback: false }))
+    (await api("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6", autoFallback: false }))
       .status,
   ).toBe(200);
 
@@ -698,7 +698,7 @@ it("refuses an automation whose model can't run at the start, instead of using i
   const { id } = await create({
     name: "Start off",
     prompt: "Do the thing",
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
   });
 
   const run = await api(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
@@ -707,7 +707,7 @@ it("refuses an automation whose model can't run at the start, instead of using i
 
   const error = await run.text();
 
-  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("claude-opus-5-6 can't run");
   expect(error).toContain("Auto-fallback is off");
 
   expect((await read(id)).runs).toEqual([]);

@@ -7,7 +7,7 @@ import {
   type SessionLineage,
   type SessionListCounts,
 } from "./session-list";
-import type { SavedSession, SessionScope } from "./session-contracts";
+import { currentSessionModels, type SavedSession, type SessionScope } from "./session-contracts";
 import { addCounts, byUpdatedAt, remoteRows, type RemoteSessionsView } from "./session-facts";
 
 export const ROW_VERSION = 1;
@@ -990,25 +990,18 @@ function assembleRows(
   );
 
   const local = served.entries.map((entry) => {
+    // SAFETY: the stored text is a SavedSession row this store wrote (put()).
+    const row = currentSessionModels(JSON.parse(entry.text) as SavedSession);
     const workspace = resolved.get(entry.id);
 
-    if (!workspace) {
-      // SAFETY: the stored text is a SavedSession row this store wrote (put()).
-      return JSON.parse(entry.text) as SavedSession;
-    }
+    if (!workspace) return row;
 
     const sidebar =
       workspace.sidebarParentId !== undefined && workspace.sidebarParentId !== entry.parentId
         ? workspace.sidebarParentId
         : undefined;
 
-    if (entry.rowWorkspace === workspace.workspaceId && sidebar === undefined) {
-      // SAFETY: the stored text is a SavedSession row this store wrote (put()).
-      return JSON.parse(entry.text) as SavedSession;
-    }
-
-    // SAFETY: the stored text is a SavedSession row this store wrote (put()).
-    const row = JSON.parse(entry.text) as SavedSession;
+    if (entry.rowWorkspace === workspace.workspaceId && sidebar === undefined) return row;
 
     return {
       ...row,

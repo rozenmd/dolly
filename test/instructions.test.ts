@@ -337,6 +337,14 @@ it("loads concurrent misses independently, caches absence until the hard TTL, an
         expect(await read()).toEqual({
           kind: "unavailable",
           reason: "storage_transient_exhausted",
+          storageRead: {
+            attempts: Array.from({ length: 3 }, () => ({
+              name: "Error",
+              message: "R2 unavailable",
+            })),
+            attemptCount: 3,
+            elapsedMs: expect.any(Number),
+          },
         });
         expect(reads).toHaveBeenCalledTimes(3);
       },
@@ -352,6 +360,8 @@ it("shares one retry budget across heads without skipping a later head's first r
   const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
   const scope = scopeKeyForLocal("fixture");
   const scopedHead = `v1/${scope}/AGENTS/head`;
+  const siblingHead = `v1/${scope}/NOTES/head`;
+  const sibling = Promise.withResolvers<null>();
   const agentsOnly = new Set<InstructionFile>(["AGENTS"]);
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
 
@@ -362,6 +372,8 @@ it("shares one retry budget across heads without skipping a later head's first r
       return null;
     }
 
+    if (key === siblingHead) return sibling.promise;
+
     if (key !== scopedHead) throw new Error("Unexpected instruction head");
     throw new Error("R2 GET failed: 503 Service Unavailable");
   });
@@ -371,12 +383,157 @@ it("shares one retry budget across heads without skipping a later head's first r
       await readHeads({ INSTRUCTIONS: binding }, [global, scope], {
         files: new Map([
           [global, agentsOnly],
-          [scope, agentsOnly],
+          [scope, new Set<InstructionFile>(["AGENTS", "NOTES"])],
         ]),
         fresh: true,
       }),
-    ).toEqual({ kind: "unavailable", reason: "storage_transient_exhausted" });
-    expect(reads.mock.calls.map(([key]) => key)).toEqual([globalHead, scopedHead]);
+    ).toEqual({
+      kind: "unavailable",
+      reason: "storage_transient_exhausted",
+      storageRead: {
+        attempts: [{ name: "Error", message: "R2 GET failed: 503 Service Unavailable" }],
+        attemptCount: 1,
+        elapsedMs: 0,
+      },
+    });
+    expect(reads.mock.calls.map(([key]) => key)).toEqual([globalHead, scopedHead, siblingHead]);
+  } finally {
+    sibling.resolve(null);
+    clock.mockRestore();
+  }
+});
+
+it("does not invoke an error name getter for diagnostics or change the retry outcome", async () => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const name = vi.fn<() => string>().mockReturnValueOnce("AbortError").mockReturnValue("Error");
+  const error = Object.defineProperty(new Error("Fixture read failed"), "name", { get: name });
+  const reads = vi.spyOn(binding, "get").mockRejectedValueOnce(error);
+
+  expect(await readHeads({ INSTRUCTIONS: binding }, [global])).toEqual({
+    kind: "unavailable",
+    reason: "storage_read_error",
+    storageRead: {
+      attempts: [{ name: "Other", message: "Fixture read failed" }],
+      attemptCount: 1,
+      elapsedMs: expect.any(Number),
+    },
+  });
+  expect(reads).toHaveBeenCalledOnce();
+  expect(name).toHaveBeenCalledTimes(3);
+});
+
+it("counts both backoffs for the refusing head without including a sibling in backoff", async () => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const scope = scopeKeyForLocal("fixture");
+  const agentsHead = `v1/${scope}/AGENTS/head`;
+  const notesHead = `v1/${scope}/NOTES/head`;
+  const sibling = Promise.withResolvers<null>();
+  const statuses = [503, 502, 504];
+  const readTimes: number[] = [];
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const start = Date.now();
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => Date.now() - start);
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+
+  const reads = vi.spyOn(binding, "get").mockImplementation(async (key) => {
+    if (key === notesHead) return sibling.promise;
+
+    if (key !== agentsHead) throw new Error("Unexpected instruction head");
+    const index = readTimes.push(performance.now()) - 1;
+
+    throw Object.assign(new Error(`Service unavailable (${index + 1})`), {
+      status: statuses[index],
+    });
+  });
+
+  try {
+    const result = readHeads({ INSTRUCTIONS: binding }, [scope], {
+      fresh: true,
+      files: new Map([[scope, new Set<InstructionFile>(["AGENTS", "NOTES"])]]),
+    });
+
+    await vi.advanceTimersByTimeAsync(250);
+    expect(readTimes).toEqual([0, 100]);
+    sibling.reject(new Error("Sibling read failed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(random).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(readTimes).toEqual([0, 100, 300]);
+    expect(reads.mock.calls.map(([key]) => key)).toEqual([
+      agentsHead,
+      notesHead,
+      agentsHead,
+      agentsHead,
+    ]);
+    expect(await result).toEqual({
+      kind: "unavailable",
+      reason: "storage_transient_exhausted",
+      storageRead: {
+        attempts: statuses.map((status, index) => ({
+          name: "Error",
+          message: `Service unavailable (${index + 1})`,
+          status,
+        })),
+        attemptCount: 3,
+        elapsedMs: 300,
+      },
+    });
+  } finally {
+    random.mockRestore();
+    clock.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["conversationId=42 session=session-abcdefghijklmnop", "[redacted id] session=[redacted id]"],
+  [
+    "revisionID: 42 UUID 00000000-0000-4000-8000-000000000001 scope local-42 and object-fixture; token abcdefghijkl9",
+    "[redacted id] UUID [redacted id] scope [redacted id] and [redacted id]; token [redacted id]",
+  ],
+  [
+    '{"text":"fixture text","sessionId":42,"stack":"fixture stack","cause":"fixture cause"}',
+    "[redacted payload]",
+  ],
+  ['Read failed ["fixture payload"] more text', "Read failed [redacted payload]"],
+  ["read %76%31%2Flocal-42%2FAGENTS%2Fhead", "read [redacted instruction key]"],
+  ["read v1%2Flocal%2D42%2FAGENTS%2Fhead", "read [redacted instruction key]"],
+  ["read 100% v1%2Flocal%2D42%2FAGENTS%2Fhead", "read 100% [redacted instruction key]"],
+  ["read v1%252Flocal%252D42%252FAGENTS%252Fhead", "read [redacted instruction key]"],
+  ["read v1%25252Flocal%25252D42%25252FAGENTS%25252Fhead", "read [redacted instruction key]"],
+  ["read v1%2525252Flocal%2525252D42%2525252FAGENTS%2525252Fhead", "[redacted encoded text]"],
+  ["read %FF v1%2Flocal%2D42%2FAGENTS%2Fhead", "[redacted encoded text]"],
+  ["disk 100% full", "disk 100% full"],
+  ["read v1/object-abcdefghijklmnop/AGENTS/headSuffix", "read [redacted instruction key]"],
+  ["read 100% v1/local-42/NOTES/rev/fixture-revision", "read 100% [redacted instruction key]"],
+  [
+    "10058: Reduce your rate of simultaneous reads",
+    "10058: Reduce your rate of simultaneous reads",
+  ],
+  ["503 Service Unavailable", "503 Service Unavailable"],
+  ["operation timed out", "operation timed out"],
+] as const)("reduces a synthetic read failure message (%s)", async (message, expected) => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+
+  vi.spyOn(binding, "get").mockImplementation(async () => {
+    clock.mockReturnValue(2_000);
+    throw Object.assign(new Error(message), { status: 503 });
+  });
+
+  try {
+    expect(await readHeads({ INSTRUCTIONS: binding }, [global])).toEqual({
+      kind: "unavailable",
+      reason: "storage_transient_exhausted",
+      storageRead: {
+        attempts: [{ name: "Error", message: expected, status: 503 }],
+        attemptCount: 1,
+        elapsedMs: 2_000,
+      },
+    });
   } finally {
     clock.mockRestore();
   }

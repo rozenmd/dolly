@@ -1,4 +1,6 @@
+import { isNumber, isString } from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import { redactText } from "./diagnostics";
 import { isLocalConversationId, parsePublicId } from "./session-id";
 import {
   isTransientStorageReadError,
@@ -145,8 +147,106 @@ export type InstructionUnavailable = typeof unavailable;
 
 type HeadReadFailure = "storage_transient_exhausted" | "storage_read_error";
 
+type InstructionReadAttempt = {
+  name?: string;
+  message?: string;
+  status?: number;
+  code?: number | "ETIMEDOUT" | "ECONNRESET";
+};
+
+export type InstructionReadDiagnostics = {
+  attempts: readonly InstructionReadAttempt[];
+  attemptCount: number;
+  elapsedMs: number;
+};
+
+const instructionStorageKey = /v1\/[\w-]+\/(?:AGENTS|CREW|NOTES)\/(?:head[\w-]*|rev\/[\w-]+)/gi;
+
+const instructionErrorName = /^[A-Za-z][A-Za-z0-9_]{0,63}(?![\s\S])/;
+
+function decodeReadErrorMessage(text: string) {
+  let decoded = text;
+
+  for (let round = 0; round < 3; round++) {
+    const next = decoded.replace(/(?:%[\da-f]{2})+/gi, (escapes) => {
+      try {
+        return decodeURIComponent(escapes);
+      } catch {
+        return escapes;
+      }
+    });
+
+    if (next === decoded) break;
+    decoded = next;
+  }
+
+  return decoded;
+}
+
+function redactReadErrorMessage(text: string) {
+  const decoded = decodeReadErrorMessage(text);
+
+  if (/%[\da-f]{2}/i.test(decoded)) return "[redacted encoded text]";
+
+  const safe = decoded
+    .replace(/[[{][\s\S]*/, "[redacted payload]")
+    .replaceAll("\\/", "/")
+    .replace(instructionStorageKey, "[redacted instruction key]")
+    .replace(
+      /(?<![\w.-])[\w.-]*id\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;|)]+)/gi,
+      "[redacted id]",
+    )
+    .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, "[redacted id]")
+    .replace(/\b(?:session|local|object)-[\w-]+/gi, "[redacted id]")
+    .replace(/[\w-]{12,}/g, (token) =>
+      /[a-z]/i.test(token) && /\d/.test(token) ? "[redacted id]" : token,
+    );
+
+  return redactText(safe).slice(0, 200);
+}
+
+function readErrorField(
+  error: Error,
+  key: "name" | "message" | "status" | "code",
+): string | number | undefined {
+  let owner: object | null = error;
+
+  for (let depth = 0; owner !== null && depth < 8; depth++) {
+    const field = Object.getOwnPropertyDescriptor(owner, key);
+
+    if (field !== undefined) {
+      const value: unknown = field.value;
+
+      return isString(value) || isNumber(value) ? value : undefined;
+    }
+
+    owner = Reflect.getPrototypeOf(owner);
+  }
+
+  return undefined;
+}
+
+function readAttempt(error: Error): InstructionReadAttempt {
+  const name = readErrorField(error, "name");
+  const message = readErrorField(error, "message");
+  const status = readErrorField(error, "status");
+  const code = readErrorField(error, "code");
+
+  return {
+    name: isString(name) && instructionErrorName.test(name) ? name : "Other",
+    ...(isString(message) && { message: redactReadErrorMessage(message) }),
+    ...(isNumber(status) && Number.isFinite(status) && { status }),
+    ...((code === "ETIMEDOUT" ||
+      code === "ECONNRESET" ||
+      (isNumber(code) && Number.isSafeInteger(code))) && { code }),
+  };
+}
+
 class InstructionHeadReadError extends Error {
-  constructor(readonly reason: HeadReadFailure) {
+  constructor(
+    readonly reason: HeadReadFailure,
+    readonly storageRead: InstructionReadDiagnostics,
+  ) {
     super(reason);
   }
 }
@@ -196,19 +296,39 @@ async function revalidate(
       ? env.INSTRUCTIONS.get(key, { onlyIf: { etagDoesNotMatch: held.etag } })
       : env.INSTRUCTIONS.get(key);
 
-  const loaded = await retryStorageRead(async () => {
-    const object = await get();
+  const failures: unknown[] = [];
+  const began = performance.now();
 
-    if (object === null) return null;
-    budget.signal.throwIfAborted();
+  const loaded = await retryStorageRead(
+    async () => {
+      const object = await get();
 
-    return { etag: object.etag, text: "body" in object ? await object.text() : undefined };
-  }, budget).catch((error) => {
-    throw new InstructionHeadReadError(
+      if (object === null) return null;
+      budget.signal.throwIfAborted();
+
+      return { etag: object.etag, text: "body" in object ? await object.text() : undefined };
+    },
+    budget,
+    failures,
+  ).catch((error) => {
+    const elapsedMs = performance.now() - began;
+
+    const reason =
       error instanceof Error && isTransientStorageReadError(error)
         ? "storage_transient_exhausted"
-        : "storage_read_error",
-    );
+        : "storage_read_error";
+
+    throw new InstructionHeadReadError(reason, {
+      attempts: failures.map((failure) => {
+        try {
+          return failure instanceof Error ? readAttempt(failure) : { name: "NonError" };
+        } catch {
+          return { name: "Other" };
+        }
+      }),
+      attemptCount: failures.length,
+      elapsedMs,
+    });
   });
 
   if (loaded === null) return null;
@@ -273,7 +393,13 @@ export async function readHeads(
     files: ReadonlyMap<InstructionScopeKey, ReadonlySet<InstructionFile>>;
     signal?: AbortSignal;
   },
-): Promise<Map<string, Revision | null> | (InstructionUnavailable & { reason?: HeadReadFailure })> {
+): Promise<
+  | Map<string, Revision | null>
+  | (InstructionUnavailable & {
+      reason?: HeadReadFailure;
+      storageRead?: InstructionReadDiagnostics;
+    })
+> {
   return withStorageReadBudget(async (budget) => {
     const heads = new Map<string, Revision | null>();
 
@@ -302,7 +428,7 @@ export async function readHeads(
       options?.signal?.throwIfAborted();
 
       return error instanceof InstructionHeadReadError
-        ? { ...unavailable, reason: error.reason }
+        ? { ...unavailable, reason: error.reason, storageRead: error.storageRead }
         : unavailable;
     }
   }, options?.signal);

@@ -203,7 +203,7 @@ it("keeps each session's effort to what its model accepts", async () => {
   });
 
   const claude = await (
-    await call("/sessions", "POST", { model: "claude-opus-5-5", thinkingLevel: "off" })
+    await call("/sessions", "POST", { model: "claude-opus-5-6", thinkingLevel: "off" })
   ).json<Listed>();
 
   expect(claude.thinkingLevel).toBe("high");

@@ -429,10 +429,10 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   for (const body of [{}, { model: "not-a-model" }, { model: 42 }])
     expect((await call("/settings/model", "PUT", body)).status).toBe(400);
 
-  expect(await (await call("/settings/model", "PUT", { model: "claude-opus-5-5" })).json()).toEqual(
+  expect(await (await call("/settings/model", "PUT", { model: "claude-opus-5-6" })).json()).toEqual(
     {
-      model: "claude-opus-5-5",
-      effective: "claude-opus-5-5",
+      model: "claude-opus-5-6",
+      effective: "claude-opus-5-6",
       ...builtIn,
       usable: false,
     },
@@ -444,19 +444,19 @@ it("saves the owner's default model in Durable Object storage and applies it to 
 
   const error = await refused.text();
 
-  expect(error).toContain("claude-opus-5-5 can't run");
+  expect(error).toContain("claude-opus-5-6 can't run");
   expect(error).toContain("Connect your Claude subscription first");
 
   await call("/auth/anthropic", "PUT", { token });
 
   await abortAllDurableObjects();
   expect(await (await call("/settings/model")).json()).toEqual({
-    model: "claude-opus-5-5",
-    effective: "claude-opus-5-5",
+    model: "claude-opus-5-6",
+    effective: "claude-opus-5-6",
     ...builtIn,
   });
   expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
   });
 
   expect(await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json()).toMatchObject({

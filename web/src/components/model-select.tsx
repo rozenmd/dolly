@@ -1,3 +1,4 @@
+import { canonicalModel } from "../../../src/model-aliases";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUturnLeftIcon,
@@ -65,7 +66,7 @@ export const SUBSCRIPTION_MODELS: PickerOption[] = [
       group: CHATGPT,
     }),
   ),
-  ...["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"].map(
+  ...["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-fable-5-2"].map(
     (value) => ({ value, label: modelName(value), group: CLAUDE }),
   ),
 ];
@@ -96,7 +97,7 @@ export const effortName = (level: string) =>
 
 export function ModelPicker({
   id,
-  value,
+  value: savedModel,
   disabled,
   defaultLabel = "Default",
   label = "Model",
@@ -118,6 +119,7 @@ export function ModelPicker({
     model.value === "" ? { ...model, label: defaultLabel } : model,
   );
 
+  const value = canonicalModel(savedModel);
   const current = options.find((model) => model.value === value);
 
   return (
@@ -220,11 +222,11 @@ const parentOf = (view: View): View | null =>
 
 export function ModelControl({
   id,
-  model,
+  model: savedModel,
   effort,
   speed = "standard",
   autoFallback = true,
-  defaultModel,
+  defaultModel: savedDefault,
   disabled,
   placement = "below",
   isDefault = false,
@@ -269,6 +271,10 @@ export function ModelControl({
   const panel = useRef<HTMLDivElement>(null);
   const menuId = useId();
   const open = view !== null;
+  const model = canonicalModel(savedModel);
+  const defaultModel = savedDefault ? canonicalModel(savedDefault) : savedDefault;
+  const workerFallback = canonicalModel(workers?.settings.workerFallbackModel ?? "");
+  const inherited = canonicalModel(workers?.inherited ?? "");
   const offersDefault = defaultModel !== undefined;
   const resolved = model || defaultModel || "";
   const modelLabel = resolved ? shortModelName(resolved) : "Default";
@@ -313,7 +319,7 @@ export function ModelControl({
   const worker = workers && {
     ...resolveWorkers(
       workers.settings,
-      workers.inherited,
+      inherited,
       workers.defaultEffort ?? DEFAULT_EFFORT,
       connected,
       go,
@@ -421,8 +427,8 @@ export function ModelControl({
             label: "Model",
             value: worker.model
               ? modelName(worker.model)
-              : workers.inherited
-                ? `Inherit · ${modelName(workers.inherited)}`
+              : inherited
+                ? `Inherit · ${modelName(inherited)}`
                 : "Inherit",
             target: "workers-model",
             popup: "listbox",
@@ -447,9 +453,7 @@ export function ModelControl({
             key: "workers-fallback-model",
             kind: "list",
             label: "Fallback",
-            value: workers.settings.workerFallbackModel
-              ? modelName(workers.settings.workerFallbackModel)
-              : "None",
+            value: workerFallback ? modelName(workerFallback) : "None",
             target: "workers-fallback-model",
             popup: "listbox",
           },
@@ -526,7 +530,7 @@ export function ModelControl({
             ? {
                 ...option,
                 label: "Inherit",
-                hint: workers?.inherited ? modelName(workers.inherited) : undefined,
+                hint: inherited ? modelName(inherited) : undefined,
               }
             : option,
         ),
@@ -534,8 +538,7 @@ export function ModelControl({
         label: "Workers model",
         name: "Workers model",
         choose: (value) =>
-          workers &&
-          change(workerModelChange(value, workers.settings, workers.inherited, connected, go)),
+          workers && change(workerModelChange(value, workers.settings, inherited, connected, go)),
       };
 
     if (list === "workers-effort")
@@ -547,7 +550,7 @@ export function ModelControl({
         choose: (value) => change({ workerThinkingLevel: value }),
       };
 
-    const fallback = workers?.settings.workerFallbackModel ?? "";
+    const fallback = workerFallback;
     const fallbackTarget = fallback || target;
 
     if (list === "workers-fallback-model")
