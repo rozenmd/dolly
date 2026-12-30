@@ -1437,7 +1437,7 @@ export class Coordination {
           const existing = state.children[key];
 
           return samePrompt(existing, input.prompt, digest) &&
-            (requestedModel === undefined || existing.model === model)
+            (requestedModel === undefined || canonicalModel(existing.model) === model)
             ? {
                 ok: true,
                 taskId: String(existing.id),
@@ -1603,7 +1603,7 @@ export class Coordination {
 
         if (existing !== undefined)
           return samePrompt(existing, input.prompt, digest) &&
-            (requestedModel === undefined || existing.model === model)
+            (requestedModel === undefined || canonicalModel(existing.model) === model)
             ? { state: "recorded", existing: { ...existing } }
             : { state: "refused", error: "requestId already used with different content or model" };
 
@@ -1699,7 +1699,7 @@ export class Coordination {
 
         if (concurrent !== undefined)
           return samePrompt(concurrent, input.prompt, digest) &&
-            (requestedModel === undefined || concurrent.model === model)
+            (requestedModel === undefined || canonicalModel(concurrent.model) === model)
             ? {
                 ok: true,
                 taskId: refOf(concurrent),
