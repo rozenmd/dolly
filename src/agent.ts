@@ -370,6 +370,8 @@ import {
   ChildRequest,
   ChildMessage,
   SessionModel,
+  SessionModelInput,
+  canonicalModel,
   modelProvider,
   DEFAULT_AUTO_FALLBACK,
   DEFAULT_OPENAI_MODEL,
@@ -730,6 +732,7 @@ import {
   MODEL_NOTICE_ENTRY,
   modelAvailable,
   providerOf,
+  resolveFallback,
   returnEntry,
   startModel,
   switchEntry,
@@ -5235,7 +5238,9 @@ export class Agent extends DurableObject<Env> {
 
     if (plan.kind === "web") {
       if (recorded === undefined) {
-        const modelId = Option.getOrUndefined(Schema.decodeUnknownOption(SessionModel)(plan.model));
+        const modelId = Option.getOrUndefined(
+          Schema.decodeUnknownOption(SessionModelInput)(plan.model),
+        );
 
         if (modelId === undefined)
           return {
@@ -11974,8 +11979,8 @@ export class Agent extends DurableObject<Env> {
               sessionMetadataKey(api.conversationId),
             );
 
-            const speed =
-              metadata?.fallback?.to === model.id ? metadata.fallback.speed : metadata?.speed;
+            const fallback = resolveFallback(metadata?.fallback);
+            const speed = fallback?.to === model.id ? fallback.speed : metadata?.speed;
 
             const plan = speed === "ultrafast" ? await this.chatgptPlan() : undefined;
 
@@ -16347,8 +16352,9 @@ export class Agent extends DurableObject<Env> {
     cause: { reason: "usage" | "unavailable"; resetsAt?: number; piRetries: boolean },
   ): Promise<boolean> {
     const program = Effect.gen({ self: this }, function* () {
-      const from = message.model;
+      const from = canonicalModel(message.model);
       const metadata = yield* this.sessionMetadata(conversationId);
+      const fallback = resolveFallback(metadata?.fallback);
       const defaults = yield* this.storedDefaults();
       const { connected, goModels } = yield* this.modelAccess;
       const worker = metadata?.spawned === true;
@@ -16360,9 +16366,9 @@ export class Agent extends DurableObject<Env> {
       const refuse = (text: string) =>
         this.noticeEntry(conversationId, from, text).pipe(Effect.as(false));
 
-      if (metadata?.fallback?.to === from)
+      if (fallback?.to === from)
         return yield* refuse(
-          `${from} ${ranOut}. It is the fallback for ${metadata.fallback.from}, and Dolly doesn't fall back twice, so the run stops here. ${metadata.fallback.from} is tried again at the first run after ${new Date(metadata.fallback.returnAt).toISOString()}.`,
+          `${from} ${ranOut}. It is the fallback for ${fallback.from}, and Dolly doesn't fall back twice, so the run stops here. ${fallback.from} is tried again at the first run after ${new Date(fallback.returnAt).toISOString()}.`,
         );
 
       const enabled = metadata?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
@@ -16372,12 +16378,14 @@ export class Agent extends DurableObject<Env> {
           `${from} ${ranOut}. Auto-fallback is off, so the run stops here. Turn it on, or choose another model.`,
         );
 
-      const target = worker ? metadata?.fallbackTarget : fallbackChoice(defaults);
+      const choice = worker ? metadata?.fallbackTarget : fallbackChoice(defaults);
 
-      if (!target)
+      if (!choice)
         return yield* refuse(
           `${from} ${ranOut}. No fallback is set, so the run stops here. Set one in ${where}, or choose another model.`,
         );
+
+      const target = { ...choice, model: canonicalModel(choice.model) };
 
       if (target.model === from)
         return yield* refuse(
@@ -16659,7 +16667,8 @@ export class Agent extends DurableObject<Env> {
 
     const program = Effect.gen({ self: this }, function* () {
       const metadata = yield* this.sessionMetadata(conversationId);
-      const state = metadata?.fallback;
+      const saved = metadata?.fallback;
+      const state = resolveFallback(saved);
 
       if (!state) {
         this.fallbackReturns.delete(key);
@@ -16676,7 +16685,7 @@ export class Agent extends DurableObject<Env> {
             this.ctx.storage.transaction(async (tx) => {
               const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
 
-              if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+              if (JSON.stringify(latest?.fallback) !== JSON.stringify(saved)) return false;
               await tx.put(sessionMetadataKey(conversationId), { ...latest, fallback: undefined });
               await tx.delete(fallbackReturnKey(conversationId));
 
@@ -16698,7 +16707,7 @@ export class Agent extends DurableObject<Env> {
             this.ctx.storage.transaction(async (tx) => {
               const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
 
-              if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+              if (JSON.stringify(latest?.fallback) !== JSON.stringify(saved)) return false;
               await tx.put(fallbackReturnKey(conversationId), at);
 
               return true;
@@ -16729,7 +16738,7 @@ export class Agent extends DurableObject<Env> {
         conversation.agent(BACKGROUND_CONTEXT),
       );
 
-      if (agent.model?.modelId !== state.to) {
+      if (canonicalModel(agent.model?.modelId ?? "") !== state.to) {
         yield* clear();
 
         return { returned: false, state } satisfies FallbackReturn;
@@ -16744,7 +16753,7 @@ export class Agent extends DurableObject<Env> {
           this.ctx.storage.transaction(async (tx) => {
             const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
 
-            if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+            if (JSON.stringify(latest?.fallback) !== JSON.stringify(saved)) return false;
             await tx.put(fallbackReturnKey(conversationId), state.returnAt);
 
             return true;
@@ -16779,9 +16788,10 @@ export class Agent extends DurableObject<Env> {
           );
 
           if (
-            JSON.stringify(latest?.fallback) !== JSON.stringify(state) ||
+            JSON.stringify(latest?.fallback) !== JSON.stringify(saved) ||
             (await isWorking(tx, conversationId)) ||
-            (await tx.doc(AgentDoc, conversationId)).model?.modelId !== state.to
+            canonicalModel((await tx.doc(AgentDoc, conversationId)).model?.modelId ?? "") !==
+              state.to
           )
             return false;
 
@@ -16942,9 +16952,11 @@ export class Agent extends DurableObject<Env> {
 
       if (!snapshot) throw new Error("Parent not found");
 
+      const currentModel = canonicalModel(current.model?.modelId ?? "");
+
       if (
         metadata.followsParentSettings === undefined &&
-        (snapshot.snapshot === undefined || snapshot.snapshot !== current.model?.modelId)
+        (snapshot.snapshot === undefined || canonicalModel(snapshot.snapshot) !== currentModel)
       )
         return;
 
@@ -16973,15 +16985,15 @@ export class Agent extends DurableObject<Env> {
       const startedOn = resolved.onFallback && snapshot.worker.startedOn;
       const preferred = startedOn ? startedOn.from : resolved.model;
 
+      const fallback = resolveFallback(metadata.fallback);
+
       const keepFallback =
-        metadata.fallback !== undefined &&
-        (unavailable !== undefined || metadata.fallback.from === preferred) &&
-        metadata.fallback.to === current.model?.modelId;
+        fallback !== undefined &&
+        (unavailable !== undefined || fallback.from === preferred) &&
+        fallback.to === currentModel;
 
       const targetModel =
-        unavailable !== undefined || keepFallback
-          ? (current.model?.modelId ?? resolved.model)
-          : resolved.model;
+        unavailable !== undefined || keepFallback ? currentModel || resolved.model : resolved.model;
 
       const changedModel = current.model?.modelId !== targetModel;
 
@@ -16996,10 +17008,10 @@ export class Agent extends DurableObject<Env> {
           );
 
       const nextFallback =
-        keepFallback && metadata.fallback
+        keepFallback && fallback
           ? {
-              ...metadata.fallback,
-              returnThinkingLevel: normalizeEffort(metadata.fallback.from, returnEffort),
+              ...fallback,
+              returnThinkingLevel: normalizeEffort(fallback.from, returnEffort),
               speed: fallbackTarget?.speed ?? DEFAULT_SPEED,
             }
           : startedOn && unavailable === undefined
@@ -17667,7 +17679,7 @@ export class Agent extends DurableObject<Env> {
 
         const speed = input.speed ?? defaults.speed ?? DEFAULT_SPEED;
 
-        const modelId = yield* Schema.decodeUnknownEffect(SessionModel)(
+        const modelId = yield* Schema.decodeUnknownEffect(SessionModelInput)(
           start?.model ?? model ?? defaultModel,
         ).pipe(
           Effect.mapError(
@@ -19851,7 +19863,7 @@ export class Agent extends DurableObject<Env> {
 
     if (Option.isSome(profile) && profile.value.reviews === true) {
       const model = Option.getOrUndefined(
-        Schema.decodeUnknownOption(SessionModel)(
+        Schema.decodeUnknownOption(SessionModelInput)(
           await this.ctx.storage.get(LEGACY_REVIEW_MODEL_KEY),
         ),
       );
@@ -24548,9 +24560,9 @@ export class Agent extends DurableObject<Env> {
       const where = spawned ? "its parent session's Workers menu" : "Settings > Models";
 
       const autoFallback = meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
-      let configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
+      let configured = canonicalModel(agent.model?.modelId ?? DEFAULT_OPENAI_MODEL);
 
-      const state = meta?.fallback;
+      const state = resolveFallback(meta?.fallback);
 
       const unusable =
         state?.to === configured ? modelUnavailable(configured, connected, goModels) : undefined;
@@ -24579,7 +24591,7 @@ export class Agent extends DurableObject<Env> {
 
       if ("error" in start) return { error: start.error };
 
-      if (start.fallback)
+      if (start.fallback) {
         yield* this.enterFallback(
           conversation.id,
           fallbackStart(
@@ -24591,6 +24603,22 @@ export class Agent extends DurableObject<Env> {
           ),
           fallbackEffort(start.model, choice?.thinkingLevel),
         );
+      } else if (agent.model && canonicalModel(agent.model.modelId) !== agent.model.modelId) {
+        yield* attempt("pi.session.configure", () =>
+          conversation.commit(async (tx) => {
+            if (await isWorking(tx, conversation.id)) return;
+
+            const { model } = await tx.doc(AgentDoc, conversation.id);
+
+            if (!model) return;
+
+            const modelId = canonicalModel(model.modelId);
+
+            if (modelId !== model.modelId)
+              await configure(tx, conversation.id, { model: { ...model, modelId } });
+          }, BACKGROUND_CONTEXT),
+        );
+      }
 
       return { started: true as const };
     });

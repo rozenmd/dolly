@@ -74,7 +74,7 @@ function claudeReply(text: string) {
         id: "msg_claude",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -195,7 +195,7 @@ async function spawn(parent: string) {
 
 async function fallBackToClaude() {
   await connectClaude();
-  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status).toBe(
+  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" })).status).toBe(
     200,
   );
 
@@ -239,7 +239,7 @@ afterEach(async () => {
 
 it("returns to the configured model when the fallback's provider goes away before its return time", async () => {
   const { id, hosts } = await fallBackToClaude();
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
 
   await setReturnAt(id, Date.now() - 1_000);
   await credentials("anthropic");
@@ -252,7 +252,7 @@ it("returns to the configured model when the fallback's provider goes away befor
   expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
 
   const [returned] = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
-  expect(returned).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol" });
+  expect(returned).toMatchObject({ from: "claude-opus-5-6", to: "gpt-6-sol" });
 }, 40_000);
 
 it("goes back to the configured model at once when the fallback it is on can't run", async () => {
@@ -269,8 +269,8 @@ it("goes back to the configured model at once when the fallback it is on can't r
   expect((await metadataOf(id))?.fallback).toBeUndefined();
 
   const [returned] = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
-  expect(returned).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol", returned: true });
-  expect(returned?.text).toContain("claude-opus-5-5 can't run");
+  expect(returned).toMatchObject({ from: "claude-opus-5-6", to: "gpt-6-sol", returned: true });
+  expect(returned?.text).toContain("claude-opus-5-6 can't run");
 }, 40_000);
 
 it("stops on its fallback when neither it nor the configured model can run, naming both", async () => {
@@ -283,18 +283,18 @@ it("stops on its fallback when neither it nor the configured model can run, nami
   expect(response.status).not.toBe(202);
 
   const text = await response.text();
-  expect(text).toContain("claude-opus-5-5 can't run: Connect your Claude subscription first");
+  expect(text).toContain("claude-opus-5-6 can't run: Connect your Claude subscription first");
   expect(text).toContain("It is the fallback for gpt-6-sol");
   expect(text).toContain("the run stops here");
   expect(text).toContain("gpt-6-sol can't run either: Connect ChatGPT first");
-  expect(text).not.toContain("Its fallback, claude-opus-5-5");
+  expect(text).not.toContain("Its fallback, claude-opus-5-6");
 
   const metadata = await metadataOf(id);
   expect(metadata?.fallback?.returnAt).toBeDefined();
   expect(text).toContain(new Date(metadata?.fallback?.returnAt ?? 0).toISOString());
 
   expect(hosts).toEqual([]);
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
 }, 40_000);
 
 it("doesn't claim the configured model can't run when the return failed for another reason", async () => {
@@ -314,14 +314,14 @@ it("doesn't claim the configured model can't run when the return failed for anot
   expect(response.status).not.toBe(202);
 
   const text = await response.text();
-  expect(text).toContain("claude-opus-5-5 can't run");
+  expect(text).toContain("claude-opus-5-6 can't run");
   expect(text).toContain("the session could not be moved back to gpt-6-sol just now");
   expect(text).not.toContain("gpt-6-sol can't run either");
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
 }, 40_000);
 
 it("refuses a start when the configured model and its fallback can't run, naming both", async () => {
-  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status).toBe(
+  expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" })).status).toBe(
     200,
   );
 
@@ -345,7 +345,7 @@ it("refuses a start when the configured model and its fallback can't run, naming
   const text = await response.text();
   expect(text).toContain("gpt-6-sol can't run: Connect ChatGPT first");
   expect(text).toContain(
-    "Its fallback, claude-opus-5-5, can't run either: Connect your Claude subscription first",
+    "Its fallback, claude-opus-5-6, can't run either: Connect your Claude subscription first",
   );
   expect(text).toContain("Settings > Models");
   expect(hosts).toEqual([]);
@@ -368,7 +368,7 @@ it("starts an owner's follow-up on the worker fallback when the worker's model c
   expect(
     (
       await configure(parent, {
-        workerModel: "claude-opus-5-5",
+        workerModel: "claude-opus-5-6",
         workerFallbackModel: "gpt-6-luna",
       })
     ).status,
@@ -377,7 +377,7 @@ it("starts an owner's follow-up on the worker fallback when the worker's model c
   const child = await spawn(parent);
   await answered(child, "Worker done");
   await idle(parent, child);
-  expect(await listed(child)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(child)).toMatchObject({ model: "claude-opus-5-6" });
 
   await credentials("anthropic");
   hosts.length = 0;
@@ -392,7 +392,7 @@ it("starts an owner's follow-up on the worker fallback when the worker's model c
     (entry) => entry.returned === false,
   );
 
-  expect(note).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-luna", reason: "unavailable" });
+  expect(note).toMatchObject({ from: "claude-opus-5-6", to: "gpt-6-luna", reason: "unavailable" });
 }, 40_000);
 
 it("refuses an owner's follow-up while auto-fallback is off, even with a worker fallback saved", async () => {
@@ -408,7 +408,7 @@ it("refuses an owner's follow-up while auto-fallback is off, even with a worker 
   expect(
     (
       await configure(parent, {
-        workerModel: "claude-opus-5-5",
+        workerModel: "claude-opus-5-6",
         workerFallbackModel: "gpt-6-luna",
         workerAutoFallback: false,
       })
@@ -425,10 +425,10 @@ it("refuses an owner's follow-up while auto-fallback is off, even with a worker 
   expect(response.status).not.toBe(202);
 
   const text = await response.text();
-  expect(text).toContain("claude-opus-5-5 can't run");
+  expect(text).toContain("claude-opus-5-6 can't run");
   expect(text).toContain("Auto-fallback is off");
   expect(text).toContain("gpt-6-luna");
-  expect(await listed(child)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(child)).toMatchObject({ model: "claude-opus-5-6" });
   expect(await entriesOf(child, FALLBACK_ENTRY)).toEqual([]);
 }, 40_000);
 
@@ -438,7 +438,7 @@ it("names the parent session's Workers menu when a worker with no fallback can't
   mockFetch(async () => claudeReply("Worker done"));
 
   const parent = await root();
-  expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
+  expect((await configure(parent, { workerModel: "claude-opus-5-6" })).status).toBe(200);
 
   const child = await spawn(parent);
   await answered(child, "Worker done");
@@ -450,7 +450,7 @@ it("names the parent session's Workers menu when a worker with no fallback can't
   expect(response.status).not.toBe(202);
 
   const text = await response.text();
-  expect(text).toContain("claude-opus-5-5 can't run: Connect your Claude subscription first");
+  expect(text).toContain("claude-opus-5-6 can't run: Connect your Claude subscription first");
   expect(text).toContain("Set a fallback model in its parent session's Workers menu");
   expect(text).not.toContain("Settings > Models");
 }, 40_000);
@@ -461,7 +461,7 @@ it("points a follow-up at Settings when the session it reaches is not a spawned 
   mockFetch(async () => claudeReply("Worker done"));
 
   const parent = await root();
-  expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
+  expect((await configure(parent, { workerModel: "claude-opus-5-6" })).status).toBe(200);
 
   const child = await spawn(parent);
   await answered(child, "Worker done");
@@ -481,7 +481,7 @@ it("points a follow-up at Settings when the session it reaches is not a spawned 
   expect(response.status).not.toBe(202);
 
   const text = await response.text();
-  expect(text).toContain("claude-opus-5-5 can't run");
+  expect(text).toContain("claude-opus-5-6 can't run");
   expect(text).toContain("Set a fallback model in Settings > Models");
   expect(text).not.toContain("Workers menu");
 }, 40_000);
@@ -510,7 +510,7 @@ it("serialises returns that find the same fallback, writing one entry", async ()
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
   expect(returned).toHaveLength(1);
-  expect(returned[0]).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol" });
+  expect(returned[0]).toMatchObject({ from: "claude-opus-5-6", to: "gpt-6-sol" });
   expect((await metadataOf(id))?.fallback).toBeUndefined();
 }, 40_000);
 

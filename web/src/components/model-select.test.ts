@@ -38,7 +38,7 @@ describe("the model menu's subscription choices", () => {
     expect(SUBSCRIPTION_MODELS[0]).toMatchObject({ value: "", label: "Default" });
     expect(
       SUBSCRIPTION_MODELS.filter((option) => option.group === CLAUDE).map((option) => option.value),
-    ).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"]);
+    ).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-fable-5-2"]);
   });
 });
 

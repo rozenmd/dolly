@@ -1986,7 +1986,7 @@ it("records a worker's fallback start the way a local spawn does, and schedules 
 
     await state.storage.put(key, {
       ...existing,
-      workerModel: "claude-opus-5-5",
+      workerModel: "claude-opus-5-6",
       workerThinkingLevel: "off",
       workerFallbackModel: "gpt-6-sol",
       workerFallbackThinkingLevel: "low",
@@ -2003,7 +2003,7 @@ it("records a worker's fallback start the way a local spawn does, and schedules 
 
   expect(await stored(home, `session-meta:${conversation}`)).toMatchObject({
     spawned: true,
-    fallback: { from: "claude-opus-5-5", to: "gpt-6-sol", reason: "unavailable" },
+    fallback: { from: "claude-opus-5-6", to: "gpt-6-sol", reason: "unavailable" },
   });
   expect(await stored(home, `fallback-return:${conversation}`)).toBeTypeOf("number");
 
@@ -2023,7 +2023,7 @@ it("records a worker's fallback start the way a local spawn does, and schedules 
 
   expect(notes).toHaveLength(1);
   expect(JSON.stringify(notes[0]?.data)).toContain(
-    "claude-opus-5-5 was unavailable after its retries",
+    "claude-opus-5-6 was unavailable after its retries",
   );
 }, 30_000);
 

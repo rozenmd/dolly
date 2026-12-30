@@ -1825,7 +1825,7 @@ function claudeReply(text: string) {
         id: "msg_review",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -1953,7 +1953,7 @@ it("keeps a review automation on its own model or the owner's fallback when it r
         method: "PUT",
         headers,
         body: JSON.stringify({
-          fallbackModel: "claude-opus-5-5",
+          fallbackModel: "claude-opus-5-6",
           fallbackThinkingLevel: "low",
         }),
       })
@@ -1980,9 +1980,9 @@ it("keeps a review automation on its own model or the owner's fallback when it r
 
   await expect
     .poll(async () => (await sessionRow(second))?.model, { timeout: 20_000 })
-    .toBe("claude-opus-5-5");
+    .toBe("claude-opus-5-6");
   expect(await sessionRow(second)).toMatchObject({
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     thinkingLevel: "low",
   });
 
@@ -2019,7 +2019,7 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
         method: "PUT",
         headers,
         body: JSON.stringify({
-          fallbackModel: "claude-opus-5-5",
+          fallbackModel: "claude-opus-5-6",
           fallbackThinkingLevel: "low",
         }),
       })
@@ -2039,9 +2039,9 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
 
   await expect
     .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 20_000 })
-    .toBe("claude-opus-5-5");
+    .toBe("claude-opus-5-6");
   expect(await sessionRow(sessionId)).toMatchObject({
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     thinkingLevel: "low",
   });
   await expect
@@ -2049,7 +2049,7 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
     .toContain("Reviewed on the fallback");
   expect(hosts).toEqual(["api.anthropic.com"]);
 
-  expect(await transcript(sessionId)).toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  expect(await transcript(sessionId)).toContain("Switched from gpt-6-sol to claude-opus-5-6");
   expect(await transcript(sessionId)).toContain("at low effort");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -2070,7 +2070,7 @@ it("refuses a review whose model can't run, and starts it on the owner's fallbac
   await expect
     .poll(async () => (await sessionRow(sessionId))?.model, { timeout: 20_000 })
     .toBe("gpt-6-sol");
-  expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+  expect(await transcript(sessionId)).toContain("Returned from claude-opus-5-6 to gpt-6-sol");
 }, 60_000);
 
 async function occurrences(stub: DurableObjectStub<Agent>, id: string, needle: string) {

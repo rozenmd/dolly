@@ -16,6 +16,7 @@ import {
   SessionModel,
   Speed,
   ThinkingLevel,
+  canonicalModel,
   connectFirst,
   modelProvider,
   type Connected,
@@ -65,9 +66,9 @@ export async function readDefaults(storage: DurableObjectStorage): Promise<Store
 export function defaultsFrom(values: ReadonlyMap<string, unknown>): StoredDefaults {
   const text = (key: string) =>
     Option.getOrNull(
-      Option.filter(
-        Schema.decodeUnknownOption(Schema.String)(values.get(key)),
-        (value) => value !== "",
+      Schema.decodeUnknownOption(Schema.String)(values.get(key)).pipe(
+        Option.filter((value) => value !== ""),
+        Option.map(canonicalModel),
       ),
     );
 
@@ -112,17 +113,24 @@ export const modelAvailable = (
   model: string,
   connected: Connected,
   goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS,
-) =>
-  Schema.is(SessionModel)(model) &&
-  connected[modelProvider(model)] &&
-  (modelProvider(model) !== "opencode-go" || goModels.includes(model));
+) => {
+  const id = canonicalModel(model);
+  const provider = modelProvider(id);
+
+  return (
+    Schema.is(SessionModel)(id) &&
+    connected[provider] &&
+    (provider !== "opencode-go" || goModels.includes(id))
+  );
+};
 
 export function modelUnavailable(
   model: string,
   connected: Connected,
   goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS,
 ) {
-  if (!Schema.is(SessionModel)(model)) return `${model} isn't in Dolly's model catalogue`;
+  if (!Schema.is(SessionModel)(canonicalModel(model)))
+    return `${model} isn't in Dolly's model catalogue`;
 
   const provider = modelProvider(model);
 
@@ -146,7 +154,7 @@ export function effectiveDefaultModel(
   connected: Connected,
   goModels: readonly string[] = OPENCODE_GO_FALLBACK_MODELS,
 ) {
-  if (stored !== null) return stored;
+  if (stored !== null) return canonicalModel(stored);
 
   if (connected.openai) return DEFAULT_OPENAI_MODEL;
 
@@ -178,6 +186,10 @@ export function startModel(
   where: string,
   autoFallback: boolean,
 ): StartModel {
+  configured = canonicalModel(configured);
+
+  if (fallback) fallback = { ...fallback, model: canonicalModel(fallback.model) };
+
   const reason = modelUnavailable(configured, connected, goModels);
 
   if (!reason) return { model: configured };
@@ -252,6 +264,10 @@ export type FallbackState = {
 
   speed: Speed;
 };
+
+export function resolveFallback(state: FallbackState | undefined): FallbackState | undefined {
+  return state && { ...state, from: canonicalModel(state.from), to: canonicalModel(state.to) };
+}
 
 export type SessionMetadata = {
   createdAt?: number;
@@ -346,13 +362,13 @@ export const sessionMetadataKey = (conversationId: ConversationId) =>
 export const retriedByPi = (message: AssistantMessage) => isRetryableAssistantError(message);
 
 export const providerOf = (model: string): ModelProvider | undefined =>
-  Schema.is(SessionModel)(model) ? modelProvider(model) : undefined;
+  Schema.is(SessionModel)(canonicalModel(model)) ? modelProvider(model) : undefined;
 
 export const fallbackChoice = (stored: StoredDefaults): FallbackChoice | undefined =>
   stored.fallbackModel === null
     ? undefined
     : {
-        model: stored.fallbackModel,
+        model: canonicalModel(stored.fallbackModel),
         thinkingLevel: stored.fallbackThinkingLevel,
         speed: stored.fallbackSpeed,
       };
@@ -362,7 +378,7 @@ export const workerFallbackChoice = (
 ): FallbackChoice | undefined =>
   metadata?.workerFallbackModel
     ? {
-        model: metadata.workerFallbackModel,
+        model: canonicalModel(metadata.workerFallbackModel),
         thinkingLevel: metadata.workerFallbackThinkingLevel ?? null,
         speed: metadata.workerFallbackSpeed ?? null,
       }

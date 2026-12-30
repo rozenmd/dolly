@@ -17,7 +17,7 @@ import {
 import * as Schema from "effect/Schema";
 import { nextCronTime, parseCron, shortestInterval, validTimeZone } from "./cron";
 import { MCP_NAME } from "./mcp";
-import { SessionModel, ThinkingLevel } from "./models";
+import { canonicalModel, SessionModelInput, ThinkingLevel } from "./models";
 import type { IntakeAgent } from "./model-defaults";
 import {
   ConversationWorkspace,
@@ -67,7 +67,7 @@ const optionalFields = {
 
   readOnly: Schema.optional(Schema.Boolean),
   workspace: Schema.optional(Schema.NullOr(WorkspaceInput)),
-  model: Schema.optional(Schema.NullOr(SessionModel)),
+  model: Schema.optional(Schema.NullOr(SessionModelInput)),
   thinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
 
   mcpServers: Schema.optional(McpServers),
@@ -1103,6 +1103,7 @@ function view({ automation, nextRunAt: next, runs }: Readonly<State>) {
 
   return {
     ...definition,
+    ...(definition.model !== undefined && { model: canonicalModel(definition.model) }),
     ...(secret !== undefined && {
       webhookPath: `/hooks/automations/${automation.id}?secret=${secret}`,
     }),

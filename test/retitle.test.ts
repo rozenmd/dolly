@@ -223,7 +223,7 @@ it("titles a session on a connected provider when the saved default's subscripti
   const saved = await SELF.fetch("https://worker/api/settings/model", {
     method: "PUT",
     headers,
-    body: JSON.stringify({ model: "claude-opus-5-5", fallbackModel: "gpt-6.2-sol" }),
+    body: JSON.stringify({ model: "claude-opus-5-6", fallbackModel: "gpt-6.2-sol" }),
   });
 
   expect(saved.status).toBe(200);

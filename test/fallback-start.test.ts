@@ -88,7 +88,7 @@ function claudeReply(text: string) {
         id: "msg_claude",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -188,7 +188,7 @@ it("starts a session on its fallback when the saved default can't run, says so i
     (
       await call("/settings/model", "PUT", {
         model: "gpt-6-sol",
-        fallbackModel: "claude-opus-5-5",
+        fallbackModel: "claude-opus-5-6",
         fallbackThinkingLevel: "low",
       })
     ).status,
@@ -209,16 +209,16 @@ it("starts a session on its fallback when the saved default can't run, says so i
 
   const { id } = await created.json<{ id: string }>();
 
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6", thinkingLevel: "low" });
   expect(await storedMetadata(id)).toMatchObject({
-    fallback: { from: "gpt-6-sol", to: "claude-opus-5-5", reason: "unavailable" },
+    fallback: { from: "gpt-6-sol", to: "claude-opus-5-6", reason: "unavailable" },
   });
 
   const notes = await entriesOf(id, FALLBACK_ENTRY);
   expect(notes).toHaveLength(1);
   expect(notes[0]).toMatchObject({
     from: "gpt-6-sol",
-    to: "claude-opus-5-5",
+    to: "claude-opus-5-6",
     thinkingLevel: "low",
     reason: "unavailable",
     returned: false,
@@ -236,7 +236,7 @@ it("starts a session on its fallback when the saved default can't run, says so i
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
   expect(returned).toHaveLength(1);
-  expect(returned[0]).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol" });
+  expect(returned[0]).toMatchObject({ from: "claude-opus-5-6", to: "gpt-6-sol" });
   expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
   expect((await storedMetadata(id))?.fallback).toBeUndefined();
 }, 40_000);
@@ -257,7 +257,7 @@ it("starts a worker on the worker fallback and says so in its transcript", async
   expect(
     (
       await call(`/sessions/${parent.id}/settings`, "PUT", {
-        workerModel: "claude-opus-5-5",
+        workerModel: "claude-opus-5-6",
         workerThinkingLevel: "off",
         workerFallbackModel: "gpt-6-sol",
         workerFallbackThinkingLevel: "low",
@@ -276,7 +276,7 @@ it("starts a worker on the worker fallback and says so in its transcript", async
   const { id } = await response.json<{ id: string }>();
 
   expect(await storedMetadata(id)).toMatchObject({
-    fallback: { from: "claude-opus-5-5", to: "gpt-6-sol", reason: "unavailable" },
+    fallback: { from: "claude-opus-5-6", to: "gpt-6-sol", reason: "unavailable" },
   });
 
   expect((await storedMetadata(id))?.workerModel).toBeUndefined();
@@ -286,12 +286,12 @@ it("starts a worker on the worker fallback and says so in its transcript", async
 
   expect(notes).toHaveLength(1);
   expect(notes[0]).toMatchObject({
-    from: "claude-opus-5-5",
+    from: "claude-opus-5-6",
     to: "gpt-6-sol",
     thinkingLevel: "low",
     reason: "unavailable",
   });
-  expect(notes[0]?.text).toContain("claude-opus-5-5 was unavailable after its retries");
+  expect(notes[0]?.text).toContain("claude-opus-5-6 was unavailable after its retries");
   expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
 
   await connectClaude();
@@ -302,7 +302,7 @@ it("starts a worker on the worker fallback and says so in its transcript", async
   expect(await runDurableObjectAlarm(env.AGENT.getByName("owner"))).toBe(true);
   now.mockRestore();
 
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
   expect(
     (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true),
   ).toHaveLength(1);
@@ -329,7 +329,7 @@ it("returns a session stored with the old fellBackTo to the model its switch nam
     const live = await harness.conversation(conversation, BACKGROUND_CONTEXT);
 
     await live?.configure(
-      { model: { provider: "anthropic", modelId: "claude-opus-5-5" }, thinkingLevel: "medium" },
+      { model: { provider: "anthropic", modelId: "claude-opus-5-6" }, thinkingLevel: "medium" },
       BACKGROUND_CONTEXT,
     );
     await harness.commit(async (tx) => {
@@ -337,7 +337,7 @@ it("returns a session stored with the old fellBackTo to the model its switch nam
         kind: FALLBACK_ENTRY,
         data: {
           from: "gpt-6-sol",
-          to: "claude-opus-5-5",
+          to: "claude-opus-5-6",
           reason: "subscription_sharing_usage_limit_exceeded: The usage limit has been reached",
         },
       });
@@ -345,11 +345,11 @@ it("returns a session stored with the old fellBackTo to the model its switch nam
     await state.storage.put(key, {
       ...metadata,
       fallback: undefined,
-      fellBackTo: "claude-opus-5-5",
+      fellBackTo: "claude-opus-5-6",
     });
   });
 
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
   expect((await storedMetadata(id))?.fallback).toBeUndefined();
 
   expect(
@@ -361,7 +361,7 @@ it("returns a session stored with the old fellBackTo to the model its switch nam
   expect(migrated?.fellBackTo).toBeUndefined();
   expect(migrated?.fallback).toMatchObject({
     from: "gpt-6-sol",
-    to: "claude-opus-5-5",
+    to: "claude-opus-5-6",
     reason: "usage",
   });
   expect(migrated?.fallback?.returnAt).toBeLessThanOrEqual(Date.now());
@@ -373,7 +373,7 @@ it("returns a session stored with the old fellBackTo to the model its switch nam
 
   expect(returned).toHaveLength(1);
   expect(returned[0]).toMatchObject({
-    from: "claude-opus-5-5",
+    from: "claude-opus-5-6",
     to: "gpt-6-sol",
     reason: "usage",
     thinkingLevel: "medium",
@@ -394,7 +394,7 @@ it("keeps the model a session stored with the old fellBackTo runs on when no swi
   );
 
   const { id } = await (
-    await call("/sessions", "POST", { model: "claude-opus-5-5" })
+    await call("/sessions", "POST", { model: "claude-opus-5-6" })
   ).json<{ id: string }>();
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -402,7 +402,7 @@ it("keeps the model a session stored with the old fellBackTo runs on when no swi
     const key = `session-meta:${conversation}`;
     const metadata = await state.storage.get<StoredMetadata>(key);
 
-    await state.storage.put(key, { ...metadata, fellBackTo: "claude-opus-5-5" });
+    await state.storage.put(key, { ...metadata, fellBackTo: "claude-opus-5-6" });
   });
 
   expect(
@@ -417,7 +417,7 @@ it("keeps the model a session stored with the old fellBackTo runs on when no swi
   await send(id);
   await answered(id, "Finished on Claude");
 
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
   expect(await entriesOf(id, FALLBACK_ENTRY)).toEqual([]);
   expect((await storedMetadata(id))?.fallback).toBeUndefined();
 }, 40_000);
@@ -428,7 +428,7 @@ it("returns an idle session that started on its fallback at the return time, wit
     (
       await call("/settings/model", "PUT", {
         model: "gpt-6-sol",
-        fallbackModel: "claude-opus-5-5",
+        fallbackModel: "claude-opus-5-6",
         fallbackThinkingLevel: "low",
       })
     ).status,
@@ -444,7 +444,7 @@ it("returns an idle session that started on its fallback at the return time, wit
 
   const { id } = await (await call("/sessions", "POST", {})).json<{ id: string }>();
 
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
   expect((await storedMetadata(id))?.fallback).toMatchObject({ from: "gpt-6-sol" });
 
   await credential("openai", openai);
@@ -460,7 +460,7 @@ it("returns an idle session that started on its fallback at the return time, wit
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
   expect(returned).toHaveLength(1);
-  expect(returned[0]).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol" });
+  expect(returned[0]).toMatchObject({ from: "claude-opus-5-6", to: "gpt-6-sol" });
   expect((await storedMetadata(id))?.fallback).toBeUndefined();
 }, 40_000);
 
@@ -485,25 +485,25 @@ it("finds a session's old fellBackTo switch when later entries pushed it off the
     const live = await harness.conversation(conversation, BACKGROUND_CONTEXT);
 
     await live?.configure(
-      { model: { provider: "anthropic", modelId: "claude-opus-5-5" }, thinkingLevel: "medium" },
+      { model: { provider: "anthropic", modelId: "claude-opus-5-6" }, thinkingLevel: "medium" },
       BACKGROUND_CONTEXT,
     );
     await harness.commit(async (tx) => {
       await tx.appendEntry(conversation, {
         kind: FALLBACK_ENTRY,
-        data: { from: "gpt-6-sol", to: "claude-opus-5-5", reason: "unavailable" },
+        data: { from: "gpt-6-sol", to: "claude-opus-5-6", reason: "unavailable" },
       });
 
       for (let index = 0; index < 60; index++)
         await tx.appendEntry(conversation, {
           kind: FALLBACK_ENTRY,
-          data: { from: "claude-opus-5-5", to: "gpt-6-sol", reason: "usage" },
+          data: { from: "claude-opus-5-6", to: "gpt-6-sol", reason: "usage" },
         });
     }, BACKGROUND_CONTEXT);
     await state.storage.put(key, {
       ...metadata,
       fallback: undefined,
-      fellBackTo: "claude-opus-5-5",
+      fellBackTo: "claude-opus-5-6",
     });
   });
 
@@ -514,7 +514,7 @@ it("finds a session's old fellBackTo switch when later entries pushed it off the
   const migrated = await storedMetadata(id);
 
   expect(migrated?.fellBackTo).toBeUndefined();
-  expect(migrated?.fallback).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5" });
+  expect(migrated?.fallback).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-6" });
 
   await send(id);
   await answered(id, "Finished on ChatGPT");
@@ -535,7 +535,7 @@ it("keeps answering a session stored with the old fellBackTo when its migration 
   );
 
   const { id } = await (
-    await call("/sessions", "POST", { model: "claude-opus-5-5" })
+    await call("/sessions", "POST", { model: "claude-opus-5-6" })
   ).json<{ id: string }>();
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
@@ -543,7 +543,7 @@ it("keeps answering a session stored with the old fellBackTo when its migration 
     const key = `session-meta:${conversation}`;
     const metadata = await state.storage.get<StoredMetadata>(key);
 
-    await state.storage.put(key, { ...metadata, fellBackTo: "claude-opus-5-5" });
+    await state.storage.put(key, { ...metadata, fellBackTo: "claude-opus-5-6" });
 
     agent["legacyFallback"] = async () => {
       throw new Error("transcript unavailable");
@@ -553,8 +553,8 @@ it("keeps answering a session stored with the old fellBackTo when its migration 
   await send(id);
   await answered(id, "Finished on Claude");
 
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
-  expect((await storedMetadata(id))?.fellBackTo).toBe("claude-opus-5-5");
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
+  expect((await storedMetadata(id))?.fellBackTo).toBe("claude-opus-5-6");
 }, 40_000);
 
 it("returns an idle session on its fallback after the object was evicted and lost its in-memory returns", async () => {
@@ -563,7 +563,7 @@ it("returns an idle session on its fallback after the object was evicted and los
     (
       await call("/settings/model", "PUT", {
         model: "gpt-6-sol",
-        fallbackModel: "claude-opus-5-5",
+        fallbackModel: "claude-opus-5-6",
         fallbackThinkingLevel: "low",
       })
     ).status,
@@ -579,7 +579,7 @@ it("returns an idle session on its fallback after the object was evicted and los
 
   const { id } = await (await call("/sessions", "POST", {})).json<{ id: string }>();
 
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
 
   await abortAllDurableObjects();
   await credential("openai", openai);
@@ -595,7 +595,7 @@ it("returns an idle session on its fallback after the object was evicted and los
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
   expect(returned).toHaveLength(1);
-  expect(returned[0]).toMatchObject({ from: "claude-opus-5-5", to: "gpt-6-sol" });
+  expect(returned[0]).toMatchObject({ from: "claude-opus-5-6", to: "gpt-6-sol" });
   expect((await storedMetadata(id))?.fallback).toBeUndefined();
 }, 40_000);
 
@@ -609,7 +609,7 @@ it("scans a session's transcript once when its migration keeps failing", async (
   );
 
   const { id } = await (
-    await call("/sessions", "POST", { model: "claude-opus-5-5" })
+    await call("/sessions", "POST", { model: "claude-opus-5-6" })
   ).json<{ id: string }>();
 
   let scans = 0;
@@ -619,7 +619,7 @@ it("scans a session's transcript once when its migration keeps failing", async (
     const key = `session-meta:${conversation}`;
     const metadata = await state.storage.get<StoredMetadata>(key);
 
-    await state.storage.put(key, { ...metadata, fellBackTo: "claude-opus-5-5" });
+    await state.storage.put(key, { ...metadata, fellBackTo: "claude-opus-5-6" });
 
     agent["legacyFallback"] = async () => {
       scans += 1;
@@ -635,7 +635,7 @@ it("scans a session's transcript once when its migration keeps failing", async (
   ).toBe(200);
 
   expect(scans).toBe(1);
-  expect((await storedMetadata(id))?.fellBackTo).toBe("claude-opus-5-5");
+  expect((await storedMetadata(id))?.fellBackTo).toBe("claude-opus-5-6");
 }, 40_000);
 
 it("reads only the return index at start, never every session's metadata", async () => {
@@ -667,7 +667,7 @@ it("backfills the return index from the stored sessions once, then leaves it alo
     (
       await call("/settings/model", "PUT", {
         model: "gpt-6-sol",
-        fallbackModel: "claude-opus-5-5",
+        fallbackModel: "claude-opus-5-6",
       })
     ).status,
   ).toBe(200);
@@ -678,7 +678,7 @@ it("backfills the return index from the stored sessions once, then leaves it alo
 
   const { id } = await (await call("/sessions", "POST", {})).json<{ id: string }>();
 
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
 
   const conversation = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const cid = (await state.storage.get<ConversationId>(`session:${id}`))!;
@@ -739,19 +739,19 @@ it("indexes a session migrated after the backfill ran, so it returns on its own"
       const live = await harness.conversation(cid, BACKGROUND_CONTEXT);
 
       await live?.configure(
-        { model: { provider: "anthropic", modelId: "claude-opus-5-5" }, thinkingLevel: "medium" },
+        { model: { provider: "anthropic", modelId: "claude-opus-5-6" }, thinkingLevel: "medium" },
         BACKGROUND_CONTEXT,
       );
       await harness.commit(async (tx) => {
         await tx.appendEntry(cid, {
           kind: FALLBACK_ENTRY,
-          data: { from: "gpt-6-sol", to: "claude-opus-5-5", reason: "unavailable" },
+          data: { from: "gpt-6-sol", to: "claude-opus-5-6", reason: "unavailable" },
         });
       }, BACKGROUND_CONTEXT);
       await state.storage.put(key, {
         ...metadata,
         fallback: undefined,
-        fellBackTo: "claude-opus-5-5",
+        fellBackTo: "claude-opus-5-6",
       });
       await state.storage.put("fallback-returns:backfilled", true);
       await state.storage.delete(`fallback-return:${cid}`);
@@ -766,7 +766,7 @@ it("indexes a session migrated after the backfill ran, so it returns on its own"
 
   const migrated = await storedMetadata(id);
 
-  expect(migrated?.fallback).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5" });
+  expect(migrated?.fallback).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-6" });
 
   const indexed = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
     state.storage.get<number>(`fallback-return:${conversation}`),
@@ -792,7 +792,7 @@ it("drops a return index key whose session has no fallback record when the alarm
   mockFetch(async () => claudeReply("Finished on Claude"));
 
   const { id } = await (
-    await call("/sessions", "POST", { model: "claude-opus-5-5" })
+    await call("/sessions", "POST", { model: "claude-opus-5-6" })
   ).json<{ id: string }>();
 
   const conversation = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {

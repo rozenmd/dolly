@@ -44,7 +44,14 @@ import {
   workspaceConfig,
   type WorkspaceState,
 } from "./workspace";
-import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
+import {
+  DEFAULT_THINKING_LEVEL,
+  SessionModel,
+  SessionModelInput,
+  canonicalModel,
+  modelProvider,
+  type Speed,
+} from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
 import { attempt, isMissingRpcMessage, OperationError } from "./operations";
 import {
@@ -662,7 +669,7 @@ export function resolveWorkerSettings(
   own: Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback"> | undefined,
   requestedModel?: string,
 ) {
-  const model = Schema.decodeUnknownSync(SessionModel)(
+  const model = Schema.decodeUnknownSync(SessionModelInput)(
     requestedModel ?? worker.model ?? agent.model?.modelId,
   );
 
@@ -1193,7 +1200,7 @@ export class Coordination {
     if (!input.prompt.trim())
       return { ok: false, error: "Need a prompt to spawn a task." } satisfies SpawnResult;
 
-    const toolModel = input.model ?? undefined;
+    const toolModel = input.model == null ? undefined : canonicalModel(input.model);
     const requestedModel = owner.model ?? toolModel;
     const unavailable = this.deps.modelUnavailable;
 

@@ -53,7 +53,7 @@ function claudeReply(text: string) {
         id: "msg_claude",
         type: "message",
         role: "assistant",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -199,13 +199,13 @@ it("switches to exactly the saved fallback, at the effort saved with it, whateve
   await connectClaude();
 
   const saved = await call("/settings/model", "PUT", {
-    fallbackModel: "claude-opus-5-5",
+    fallbackModel: "claude-opus-5-6",
     fallbackThinkingLevel: "medium",
   });
 
   expect(saved.status).toBe(200);
   expect(await saved.json()).toMatchObject({
-    fallback: { model: "claude-opus-5-5", thinkingLevel: "medium", speed: null, usable: true },
+    fallback: { model: "claude-opus-5-6", thinkingLevel: "medium", speed: null, usable: true },
   });
 
   const hosts: string[] = [];
@@ -227,17 +227,17 @@ it("switches to exactly the saved fallback, at the effort saved with it, whateve
   const [note] = await entriesOf(id, FALLBACK_ENTRY);
   expect(note).toMatchObject({
     from: "gpt-6-sol",
-    to: "claude-opus-5-5",
+    to: "claude-opus-5-6",
     thinkingLevel: "medium",
     reason: "usage",
   });
   expect(note?.text).toContain("reached its usage limit");
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "medium" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6", thinkingLevel: "medium" });
 }, 30_000);
 
 it("retries an overloaded 429 instead of treating it as a usage limit, then falls back only when the retries run out", async () => {
   await connectClaude();
-  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
+  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" });
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -306,7 +306,7 @@ it("never selects a model other than the session's own or the owner's fallback, 
   await expect.poll(() => runFailed(bare.id), { timeout: 20_000 }).toBe("model_error");
   expect(await listed(bare.id)).toMatchObject({ model: "gpt-6-luna" });
 
-  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
+  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" });
 
   const chosen = await (
     await call("/sessions", "POST", { model: "gpt-6-luna" })
@@ -316,15 +316,15 @@ it("never selects a model other than the session's own or the owner's fallback, 
   await answered(chosen.id, "Finished on Claude");
 
   const moved = (await entriesOf(chosen.id, FALLBACK_ENTRY)).map((note) => note.to);
-  expect(moved).toEqual(["claude-opus-5-5"]);
-  expect(await listed(chosen.id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(moved).toEqual(["claude-opus-5-6"]);
+  expect(await listed(chosen.id)).toMatchObject({ model: "claude-opus-5-6" });
 
   expect(hosts).not.toContain("opencode.ai");
 }, 40_000);
 
 it("refuses a fallback that's switched off by auto-fallback, and names the switch", async () => {
   await connectClaude();
-  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
+  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" });
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -358,7 +358,7 @@ it("refuses a start on an unusable model when auto-fallback is off, naming the m
 
   const saved = await call("/settings/model", "PUT", {
     model: "gpt-6-sol",
-    fallbackModel: "claude-opus-5-5",
+    fallbackModel: "claude-opus-5-6",
     autoFallback: false,
   });
 
@@ -397,7 +397,7 @@ it("refuses a start on an unusable model when auto-fallback is off, naming the m
 
 it("names both models and stops when the fallback runs out too: no chain", async () => {
   await connectClaude();
-  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
+  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" });
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -414,16 +414,16 @@ it("names both models and stops when the fallback runs out too: no chain", async
   await expect.poll(() => runFailed(id), { timeout: 20_000 }).toBe("model_error");
 
   expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
   const [notice] = await entriesOf(id, MODEL_NOTICE_ENTRY);
   expect(notice?.text).toContain("gpt-6-sol");
-  expect(notice?.text).toContain("claude-opus-5-5");
+  expect(notice?.text).toContain("claude-opus-5-6");
   expect(notice?.text).toContain("doesn't fall back twice");
 }, 30_000);
 
 it("returns to the configured model once its wait has passed, and falls back again if it runs out again", async () => {
   await connectClaude();
-  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
+  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" });
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -438,7 +438,7 @@ it("returns to the configured model once its wait has passed, and falls back aga
 
   await send(id);
   await answered(id, "Finished on Claude");
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
 
   await setReturnAt(id, Date.now() - 1_000);
   hosts.length = 0;
@@ -464,12 +464,12 @@ it("returns to the configured model once its wait has passed, and falls back aga
     .toBe(2);
 
   expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
 }, 40_000);
 
 it("keeps the session on its fallback until the wait has passed", async () => {
   await connectClaude();
-  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
+  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" });
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -490,7 +490,7 @@ it("keeps the session on its fallback until the wait has passed", async () => {
   await answered(id, "Finished on Claude");
 
   expect(hosts).toEqual(["api.anthropic.com"]);
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6" });
 }, 40_000);
 
 it("starts a session on its fallback when its own model can't run, and refuses the message while no fallback is set", async () => {
@@ -521,21 +521,21 @@ it("starts a session on its fallback when its own model can't run, and refuses t
   expect(hosts).toEqual([]);
 
   await call("/settings/model", "PUT", {
-    fallbackModel: "claude-opus-5-5",
+    fallbackModel: "claude-opus-5-6",
     fallbackThinkingLevel: "low",
   });
   await send(id);
   await answered(id, "Finished on Claude");
 
   expect(hosts).toEqual(["api.anthropic.com"]);
-  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  expect(await listed(id)).toMatchObject({ model: "claude-opus-5-6", thinkingLevel: "low" });
   const [note] = await entriesOf(id, FALLBACK_ENTRY);
-  expect(note).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5", reason: "unavailable" });
+  expect(note).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-6", reason: "unavailable" });
 }, 40_000);
 
 it("doesn't start a session on its fallback while auto-fallback is off", async () => {
   await connectClaude();
-  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
+  await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-6" });
   const hosts: string[] = [];
 
   mockFetch(async (url) => {
@@ -568,7 +568,7 @@ it("doesn't start a session on its fallback while auto-fallback is off", async (
 
 it("titles new sessions on the fallback's provider while the saved default can't run", async () => {
   await connectClaude();
-  await call("/settings/model", "PUT", { model: "gpt-6-sol", fallbackModel: "claude-opus-5-5" });
+  await call("/settings/model", "PUT", { model: "gpt-6-sol", fallbackModel: "claude-opus-5-6" });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:openai");
@@ -597,7 +597,7 @@ it("titles new sessions on the fallback's provider while the saved default can't
 it("titles a session on a connected provider when the saved default and its fallback can't run", async () => {
   await connectClaude();
 
-  const created = await call("/sessions", "POST", { model: "claude-opus-5-5" });
+  const created = await call("/sessions", "POST", { model: "claude-opus-5-6" });
   expect(created.status).toBe(201);
   const { id } = await created.json<{ id: string }>();
 
@@ -634,8 +634,8 @@ it("refuses a fallback that is not a catalogued model's saved effort, and runs a
   expect(fallbackEffort("gpt-6.2-sol", "off")).toBe("medium");
   expect(fallbackEffort("gpt-6.2-sol", "max")).toBe("max");
   expect(fallbackEffort("gpt-6-luna", null)).toBe("medium");
-  expect(fallbackEffort("claude-opus-5-5", "xhigh")).toBe("xhigh");
-  expect(fallbackEffort("claude-opus-5-5", undefined)).toBe("medium");
+  expect(fallbackEffort("claude-opus-5-6", "xhigh")).toBe("xhigh");
+  expect(fallbackEffort("claude-opus-5-6", undefined)).toBe("medium");
 });
 
 it("classifies each provider's failures: usage, transient and other", () => {

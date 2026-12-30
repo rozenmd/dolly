@@ -1,4 +1,4 @@
-import type { StreamFunction, StreamOptions } from "@earendil-works/pi-ai";
+import type { Model, StreamFunction, StreamOptions } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { stream, streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Credentials } from "./credentials";
-import { AnthropicModel } from "./models";
+import { AnthropicModel, modelInput } from "./models";
 import { redact } from "./diagnostics";
 import { attempt } from "./operations";
 import { observeUsage } from "./usage";
@@ -78,7 +78,59 @@ export const AnthropicSetup = Schema.Struct({
   token: Schema.String.check(Schema.isMaxLength(8192)),
 });
 
-export const AnthropicProbe = Schema.Struct({ model: Schema.optional(AnthropicModel) });
+export const AnthropicProbe = Schema.Struct({ model: Schema.optional(modelInput(AnthropicModel)) });
+
+const OPUS_5_6 = {
+  id: "claude-opus-5-6",
+  name: "Claude Opus 5.6",
+  api: "anthropic-messages",
+  provider: "anthropic",
+  baseUrl: "https://api.anthropic.com",
+  reasoning: true,
+  input: ["text", "image"],
+  cost: {
+    input: 4,
+    output: 20,
+    cacheRead: 0.2,
+    cacheWrite: 5,
+  },
+  contextWindow: 1000000,
+  maxTokens: 128000,
+  thinkingLevelMap: {
+    minimal: null,
+    low: "low",
+    medium: "medium",
+    high: "high",
+    xhigh: "xhigh",
+    max: "max",
+    off: null,
+  },
+  compat: {
+    forceAdaptiveThinking: true,
+    supportsTemperature: false,
+    supportsMidConvoEffort: true,
+    supportsMidConvoSystemMessages: true,
+    supportsMidConvoToolChanges: true,
+    supportsStrictTools: true,
+  },
+  promptCache: {
+    short: 300,
+    long: 3600,
+  },
+  inputLimits: {
+    maxRequestBytes: 33554432,
+    images: {
+      maxPerRequest: 600,
+      resize: {
+        maxWidth: 2000,
+        maxHeight: 2000,
+        maxBytes: 4718592,
+        jpegQuality: 80,
+      },
+    },
+  },
+  type: "chat",
+} satisfies Model<"anthropic-messages">;
 
 export function claudeProvider(
   onHeaders?: (headers: Record<string, string>) => void,
@@ -86,6 +138,7 @@ export function claudeProvider(
   claudeCode?: ClaudeCodeRoute,
 ) {
   const provider = anthropicProvider();
+  const models = provider.getModels();
   const routed = claudeCode ? viaClaudeCode(stream, claudeCode) : stream;
   const routedSimple = claudeCode ? viaClaudeCode(streamSimple, claudeCode) : streamSimple;
 
@@ -93,7 +146,7 @@ export function claudeProvider(
     id: provider.id,
     name: provider.name,
     baseUrl: provider.baseUrl,
-    models: provider.getModels(),
+    models: models.some(({ id }) => id === OPUS_5_6.id) ? models : [...models, OPUS_5_6],
     auth: { apiKey: provider.auth.apiKey },
     api: onHeaders
       ? {

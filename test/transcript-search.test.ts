@@ -644,7 +644,7 @@ it("reads the producing provider and model per assistant message across a model 
       await SELF.fetch(`https://worker/api/sessions/${work}/settings`, {
         method: "PUT",
         headers,
-        body: JSON.stringify({ model: "claude-opus-5-5" }),
+        body: JSON.stringify({ model: "claude-opus-5-6" }),
       })
     ).status,
   ).toBe(200);
@@ -657,7 +657,7 @@ it("reads the producing provider and model per assistant message across a model 
           id: "msg_claude",
           type: "message",
           role: "assistant",
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           content: [],
           stop_reason: null,
           stop_sequence: null,
@@ -719,7 +719,7 @@ it("reads the producing provider and model per assistant message across a model 
   expect(fullMessages.find((message) => message.text === "Second provider answer")).toMatchObject({
     role: "assistant",
     provider: "anthropic",
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     api: "anthropic-messages",
   });
 }, 40_000);

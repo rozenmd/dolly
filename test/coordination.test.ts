@@ -2010,7 +2010,7 @@ it("refuses unknown, disconnected and inexact model ids with only available alte
   const attempts = [
     "",
     "unknown-fixture-model",
-    "claude-opus-5-5",
+    "claude-opus-5-6",
     "GPT-6-LUNA",
     " gpt-6-luna ",
     "GPT-6 Luna",
@@ -2572,7 +2572,7 @@ it("validates the worker model and refuses children when its subscription is gon
   expect((await configure(parent, { workerModel: "unknown" })).status).toBe(400);
   expect((await configure(parent, { workerModel: 5 })).status).toBe(400);
 
-  const disconnected = await configure(parent, { workerModel: "claude-opus-5-5" });
+  const disconnected = await configure(parent, { workerModel: "claude-opus-5-6" });
   expect(disconnected.status).toBe(409);
   expect(await disconnected.json()).toEqual({ error: "Connect your Claude subscription first" });
   expect((await listed(parent)).workerModel).toBeUndefined();
@@ -2580,7 +2580,7 @@ it("validates the worker model and refuses children when its subscription is gon
   const refused = await SELF.fetch("https://worker/api/sessions", {
     method: "POST",
     headers,
-    body: JSON.stringify({ orchestrator: true, workerModel: "claude-opus-5-5" }),
+    body: JSON.stringify({ orchestrator: true, workerModel: "claude-opus-5-6" }),
   });
 
   expect(refused.status).toBe(409);
@@ -2600,14 +2600,14 @@ it("validates the worker model and refuses children when its subscription is gon
   roots.push(orchestrator);
   expect((await listed(orchestrator)).workerModel).toBe("claude-sonnet-5-5");
 
-  expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
+  expect((await configure(parent, { workerModel: "claude-opus-5-6" })).status).toBe(200);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
 
   for (const [session, model] of [
-    [parent, "claude-opus-5-5"],
+    [parent, "claude-opus-5-6"],
     [orchestrator, "claude-sonnet-5-5"],
   ] as const) {
     const blocked = await post(`${session}/children`, {

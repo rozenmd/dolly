@@ -380,7 +380,7 @@ it("keeps the fallback in the marker, so the repair restores it after the creati
 
   const startedOn = {
     from: "gpt-6-sol",
-    to: "claude-opus-5-5",
+    to: "claude-opus-5-6",
     reason: "unavailable" as const,
     at: Date.now(),
     returnAt: Date.now() + 900_000,
@@ -397,7 +397,7 @@ it("keeps the fallback in the marker, so the repair restores it after the creati
   expect(
     await runInDurableObject(owner(), (agent) =>
       agent["createGitHubSession"](delivery, {
-        model: { provider: "anthropic" as const, modelId: "claude-opus-5-5" },
+        model: { provider: "anthropic" as const, modelId: "claude-opus-5-6" },
         thinkingLevel: "low" as const,
         startedOn,
       }),
@@ -411,7 +411,7 @@ it("keeps the fallback in the marker, so the repair restores it after the creati
     markerKey(delivery),
   );
 
-  expect(marker?.startedOn).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-5" });
+  expect(marker?.startedOn).toMatchObject({ from: "gpt-6-sol", to: "claude-opus-5-6" });
 
   await repair();
 
@@ -425,7 +425,7 @@ it("keeps the fallback in the marker, so the repair restores it after the creati
 
   expect(metadata?.fallback).toMatchObject({
     from: "gpt-6-sol",
-    to: "claude-opus-5-5",
+    to: "claude-opus-5-6",
     returnThinkingLevel: "low",
   });
 }, 60_000);
@@ -646,7 +646,7 @@ it("starts on the owner's fallback in its own object, and records it like a sess
 
   const startedOn = {
     from: "gpt-6-sol",
-    to: "claude-opus-5-5",
+    to: "claude-opus-5-6",
     reason: "unavailable" as const,
     at: Date.now(),
     returnAt: Date.now() + 900_000,
@@ -656,7 +656,7 @@ it("starts on the owner's fallback in its own object, and records it like a sess
 
   const answered = await runInDurableObject(owner(), (agent) =>
     agent["createGitHubSession"](delivery, {
-      model: { provider: "anthropic" as const, modelId: "claude-opus-5-5" },
+      model: { provider: "anthropic" as const, modelId: "claude-opus-5-6" },
       thinkingLevel: "low" as const,
       startedOn,
     }),
@@ -675,7 +675,7 @@ it("starts on the owner's fallback in its own object, and records it like a sess
 
   expect(metadata?.fallback).toMatchObject({
     from: "gpt-6-sol",
-    to: "claude-opus-5-5",
+    to: "claude-opus-5-6",
     returnThinkingLevel: "low",
   });
 }, 60_000);
