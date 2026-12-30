@@ -43,6 +43,7 @@ afterEach(async () => {
 
 const summaryKey = (id: ConversationId) => `session-transcript-summary:${id}`;
 const promptTail = "Fixture details beyond the title";
+const lineTail = "Fixture details beyond the character limit";
 const unused = "synthetic-fixture-unrelated-secret";
 const mask = "[redacted]";
 
@@ -242,7 +243,7 @@ it.each(Object.entries(secrets))(
       [0, 16, 75, 84].map(async (offset) => {
         const before = "x".repeat(offset);
         const suffix = name === "mcpAccess" ? ` and ${secrets.mcpHeader}` : "";
-        const plain = `${before}${value}${suffix} trailing words`;
+        const plain = `${before}${value}${suffix} ${"x".repeat(80)} ${lineTail}`;
 
         const session = await seed([
           input(`${plain}\n${promptTail}`),
@@ -278,6 +279,7 @@ it.each(Object.entries(secrets))(
       });
       expect(current.redaction).not.toBe(prior.redaction);
       expect(JSON.stringify(current)).not.toContain(promptTail);
+      expect(JSON.stringify(current)).not.toContain(lineTail);
 
       for (const currentValue of Object.values(secrets)) {
         expect(title).not.toContain(currentValue);
@@ -314,6 +316,17 @@ it.each(Object.entries(secrets))(
         ["session_list_serve"],
       );
     }
+
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.delete(fixtures.map(({ session }) => summaryKey(session.conversation))),
+    );
+    await cold();
+    log.mockClear();
+    const full = await list();
+    expectWork(log, { summaryCacheMissesAbsent: fixtures.length, summaryTitlesRebuilt: 0 });
+
+    for (const { session } of fixtures)
+      expect(row(rebuilt, session).title).toBe(row(full, session).title);
   },
   30_000,
 );
@@ -452,6 +465,48 @@ it.each(["older summary", "missing entry", "foreign entry", "unusable prompt"] a
     });
   },
 );
+
+it("keeps a locator-less title across a transcript-only append until credentials change", async () => {
+  const secret = "synthetic-fixture-legacy-append";
+  const session = await seed([input(`First prompt ${secret}`), input("Second prompt", 200)]);
+  const initial = row(await list(), session);
+  const { titleEntryId, ...older } = await saved(session);
+  expect(titleEntryId).toBe(session.entries[0]);
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(summaryKey(session.conversation), older),
+  );
+  await append(session, "Third prompt", 300);
+  await cold();
+  const log = vi.spyOn(console, "info").mockImplementation(() => {});
+  expect(row(await list(), session)).toMatchObject({ title: initial.title, updatedAt: 300 });
+  expect(await saved(session)).not.toHaveProperty("titleEntryId");
+  expectWork(log, {
+    summaryCacheMissesTranscriptChanged: 1,
+    summaryEntriesRead: 3,
+    summaryTitlesRebuilt: 0,
+  });
+
+  await useKey(secret);
+  await cold();
+  log.mockClear();
+  expect(row(await list(), session).title).toBe(`First prompt ${mask}`);
+  expect((await saved(session)).titleEntryId).toBe(session.entries[0]);
+  expectWork(log, {
+    summaryCacheMissesSecretsOnly: 1,
+    summaryEntriesRead: 6,
+    summaryTitlesRebuilt: 0,
+  });
+
+  await useKey(unused);
+  await cold();
+  log.mockClear();
+  await list();
+  expectWork(log, {
+    summaryCacheMissesSecretsOnly: 1,
+    summaryEntriesRead: 1,
+    summaryTitlesRebuilt: 1,
+  });
+});
 
 it.each([false, true])(
   "checks the no-prompt marker after a new entry (credential change: %s)",
