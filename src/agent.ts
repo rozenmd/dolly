@@ -14090,47 +14090,52 @@ export class Agent extends DurableObject<Env> {
     options: { canViewImages?: boolean; secrets?: readonly string[] } = {},
   ) {
     const workspace = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+    const readOnly = isReadOnly(workspace);
+    const action = input.operation.action;
+
+    const reviewWrite =
+      action === "create_review" ||
+      action === "reply_to_review_comment" ||
+      action === "resolve_review_thread";
+
+    const refusal = !READ_ONLY_GITHUB_ACTIONS.has(action)
+      ? READ_ONLY_REFUSAL
+      : reviewWrite
+        ? reviewWriteRefusal(workspace, input.operation)
+        : undefined;
+
+    if (readOnly && refusal) return { ok: false as const, code: "read_only", message: refusal };
     const reviewRestriction = await this.reviewRepositoryRestriction(id, workspace);
 
-    if (reviewRestriction || isReadOnly(workspace)) {
-      if (!READ_ONLY_GITHUB_ACTIONS.has(input.operation.action))
-        return { ok: false as const, code: "read_only", message: READ_ONLY_REFUSAL };
+    if (reviewRestriction && refusal)
+      return { ok: false as const, code: "read_only", message: refusal };
 
-      if (
-        input.operation.action === "create_review" ||
-        input.operation.action === "reply_to_review_comment" ||
-        input.operation.action === "resolve_review_thread"
-      ) {
-        const refusal = reviewWriteRefusal(workspace, input.operation);
+    if ((reviewRestriction || readOnly) && reviewWrite) {
+      if (input.operation.action === "resolve_review_thread")
+        return this.githubExecute(input, {
+          ownThreadsOnly: true,
+          head: workspace?.reviewTarget?.sha,
+          reviewRestriction,
+        });
 
-        if (refusal) return { ok: false as const, code: "read_only", message: refusal };
+      const published = await this.publishReview(input, reviewRestriction);
 
-        if (input.operation.action === "resolve_review_thread")
-          return this.githubExecute(input, {
-            ownThreadsOnly: true,
-            head: workspace?.reviewTarget?.sha,
-            reviewRestriction,
-          });
+      if (published.ok && input.operation.action === "create_review") {
+        const { repository, number, commit_id } = input.operation;
 
-        const published = await this.publishReview(input, reviewRestriction);
+        const ci: CiEvent = {
+          installationId: 0,
+          repository: repository.toLowerCase(),
+          shas: [commit_id.toLowerCase()],
+          pulls: [number],
+          review: true,
+        };
 
-        if (published.ok && input.operation.action === "create_review") {
-          const { repository, number, commit_id } = input.operation;
-
-          const ci: CiEvent = {
-            installationId: 0,
-            repository: repository.toLowerCase(),
-            shas: [commit_id.toLowerCase()],
-            pulls: [number],
-            review: true,
-          };
-
-          await this.ciWaiter.nudge(ci).catch(() => 0);
-          await this.forwardCiNudge(ci).catch(() => undefined);
-        }
-
-        return published;
+        await this.ciWaiter.nudge(ci).catch(() => 0);
+        await this.forwardCiNudge(ci).catch(() => undefined);
       }
+
+      return published;
     }
 
     const secrets =
