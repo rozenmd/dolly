@@ -24,15 +24,19 @@ scopes even when the body has only one scope. A `304 Not Modified` carries the s
 ## Conditional reads and versions
 
 Responses carry `ETag: "<version>:<scope>"`. Send it back as `If-None-Match` to get a `304` with no
-body when the server can verify the held representation. Weak and strong tags can be used in a
-comma-separated list; only tags for the requested scope can match. A request without a validator
-always returns a current list. Once the last authoritative read is 60 seconds old, or earlier
-when PR readiness expires, the next conditional check requires a live build. After hibernation,
-only a fresh build matching the saved hash of the exact scope body and counts can preserve its
-validator. An unconditional or stale request still gets a 200, but no longer invalidates other
-tabs when that check matches. One scope cannot vouch for another. The cold check saves bytes,
-not the cost of verification. Filling a missing SQL row with the prompt time the live list was
-already returning is not a publication; genuine attention changes and drift still are.
+body when the list version still applies. Weak and strong tags can be used in a comma-separated
+list; only tags for the requested scope can match. A request without a validator always returns a
+current list. Once the last authoritative read is 60 seconds old, or earlier when PR readiness
+expires, the next conditional check requires a live build. After hibernation, only a fresh build
+matching the saved hash of the built scope rows and counts can preserve its validator. The hash
+covers rows before output redaction is applied to copied rows. A change in output redaction alone
+does not change the validator, so a `304` can confirm a body fetched earlier until the list version
+next changes. Responses with a body apply current redaction to copied rows.
+
+An unconditional or stale request still gets a 200, but no longer invalidates other tabs when that
+check matches. One scope cannot vouch for another. The cold check saves bytes, not the cost of
+verification. Filling a missing SQL row with the prompt time the live list was already returning
+is not a publication; genuine attention changes and drift still are.
 
 A conditional 200 emits `event: "session_list_conditional_200"` with a bounded `reason` and
 `scope`. On `etag_mismatch`, `difference` is the signed server version minus the nearest valid
