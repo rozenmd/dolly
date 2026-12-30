@@ -871,11 +871,7 @@ const InstructionOrigin = Schema.Union([
 const RefusedAutomations = Schema.Struct({ refused: Schema.String });
 
 function originMayReadSessions(origin: SessionOrigin | undefined) {
-  return (
-    origin?.kind === "web" ||
-    origin?.kind === "automation" ||
-    (origin?.kind === "github" && origin.review === true)
-  );
+  return origin?.kind === "web" || origin?.kind === "automation";
 }
 
 function originMayUseTracker(origin: SessionOrigin | undefined) {
