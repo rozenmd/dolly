@@ -25,9 +25,9 @@ if test "${DOLLY_CHECKOUT_BASE_ONLY:-}" != 1; then workref="refs/heads/$branch";
 advertised=$(git -C "$setup/repo" ls-remote --symref -- origin HEAD ${workref:+"$workref"})
 default=$(printf '%s\n' "$advertised" | sed -n 's|^ref: refs/heads/\(.*\)	HEAD$|\1|p')
 empty=
-if test -z "$advertised"; then
+if ! printf '%s\n' "$advertised" | grep -q '^[0-9a-f]'; then
   remaining=$(git -C "$setup/repo" ls-remote -- origin) || exit 1
-  if test -z "$remaining"; then empty=1; fi
+  if ! printf '%s\n' "$remaining" | grep -q '^[0-9a-f]'; then empty=1; fi
 fi
 # Git handles HEAD, branches, tags and exact revisions without a separate lookup. FETCH_HEAD's
 # first line, which checkout uses, is the first refspec: $ref.
