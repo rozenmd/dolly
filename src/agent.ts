@@ -11655,6 +11655,46 @@ export class Agent extends DurableObject<Env> {
       );
     };
 
+    const readPromptThreads = (input: PromptInput, context: Context) =>
+      Promise.all([
+        input.read.snapshot(GitHubThreads, context),
+        input.read.snapshot(SlackThreads, context),
+      ]);
+
+    const promptThreadReads = new WeakMap<PromptInput, ReturnType<typeof readPromptThreads>>();
+
+    const promptThreads = (input: PromptInput, context: Context) => {
+      const previous = promptThreadReads.get(input);
+
+      if (previous) return previous;
+      const threads = readPromptThreads(input, context);
+
+      promptThreadReads.set(input, threads);
+
+      return threads;
+    };
+
+    const promptOrigin = async (input: PromptInput, context: Context) => {
+      const id = input.conversationId;
+
+      if (this.adopted?.conversation === id && this.adopted.kind !== undefined)
+        return this.adopted.kind === "github" ? this.sessionOriginAtRoot(id) : undefined;
+
+      if (this.role === "session") return this.sessionOrigin(id);
+      const threads = await promptThreads(input, context);
+
+      const hosted = Object.entries(threads[0]?.threads ?? {}).flatMap(([key, thread]) =>
+        key.startsWith("review:") && thread.id !== undefined ? [thread.id] : [],
+      );
+
+      if (!hosted.length) return undefined;
+      const root = hosted.includes(id) ? id : await this.sessionRoot(id);
+
+      return root !== undefined && hosted.includes(root)
+        ? this.sessionOriginAtRoot(root, threads)
+        : undefined;
+    };
+
     const promptReviewRestrictions = new WeakMap<
       PromptInput,
       Promise<ExecuteOptions["reviewRestriction"]>
@@ -11663,12 +11703,14 @@ export class Agent extends DurableObject<Env> {
     const promptReviewRestriction = (
       input: PromptInput,
       state: WorkspaceState | null | undefined,
+      context: Context,
     ) => {
-      if (!state?.reviewTarget && !isReadOnly(state)) return undefined;
       let restriction = promptReviewRestrictions.get(input);
 
       if (!restriction) {
-        restriction = this.reviewRepositoryRestriction(input.conversationId, state);
+        restriction = this.reviewRepositoryRestriction(input.conversationId, state, () =>
+          promptOrigin(input, context),
+        );
         promptReviewRestrictions.set(input, restriction);
       }
 
@@ -11685,7 +11727,7 @@ export class Agent extends DurableObject<Env> {
       section("workspace-context", async (input, context) => {
         const { read, conversationId } = input;
         const state = await read.snapshot(ConversationWorkspace, conversationId, context);
-        const restriction = await promptReviewRestriction(input, state);
+        const restriction = await promptReviewRestriction(input, state, context);
 
         return workspacePrompt(
           state,
@@ -11701,7 +11743,7 @@ export class Agent extends DurableObject<Env> {
       section("repository-skills", async (input, context) => {
         const { read, conversationId } = input;
         const state = await read.snapshot(ConversationWorkspace, conversationId, context);
-        const restriction = await promptReviewRestriction(input, state);
+        const restriction = await promptReviewRestriction(input, state, context);
         const active = activeWorkspace(state, this.workspaceNameOf(conversationId), restriction);
 
         if (!active) return "No active repository; attach a repository to discover its skills.";
@@ -11765,7 +11807,9 @@ export class Agent extends DurableObject<Env> {
         commitAttributionPrompt(await this.commitCoauthor()),
       ),
       section("papercuts", () => papercutsPrompt),
-      section("mcp-servers", async ({ read, conversationId }, context) => {
+      section("mcp-servers", async (input, context) => {
+        const { read, conversationId } = input;
+
         if (this.role === "session") {
           const scope = await this.mcpScope(conversationId);
 
@@ -11774,10 +11818,9 @@ export class Agent extends DurableObject<Env> {
 
         if (read !== this.harness) this.preparedInternalSessions.delete(conversationId);
 
-        const [workspace, github, slack, automation] = await Promise.all([
+        const [workspace, [github, slack], automation] = await Promise.all([
           read.snapshot(ConversationWorkspace, conversationId, context),
-          read.snapshot(GitHubThreads, context),
-          read.snapshot(SlackThreads, context),
+          promptThreads(input, context),
           read.snapshot(AutomationRunDoc, conversationId, context),
         ]);
 
@@ -15739,14 +15782,13 @@ export class Agent extends DurableObject<Env> {
   private async reviewRepositoryRestriction(
     id: ConversationId,
     state: WorkspaceState | null | undefined,
+    readOrigin = () =>
+      this.adopted?.conversation === id ? this.sessionOriginAtRoot(id) : this.sessionOrigin(id),
   ): Promise<ExecuteOptions["reviewRestriction"]> {
     const target = state?.reviewTarget;
 
     if (!target) {
-      const origin =
-        this.adopted?.conversation === id
-          ? await this.sessionOriginAtRoot(id)
-          : await this.sessionOrigin(id);
+      const origin = await readOrigin();
 
       return origin?.kind === "github" && origin.review ? { repository: null } : undefined;
     }
@@ -23574,7 +23616,17 @@ export class Agent extends DurableObject<Env> {
     return root === undefined ? undefined : await this.sessionOriginAtRoot(root);
   }
 
-  private async sessionOriginAtRoot(root: ConversationId): Promise<SessionOrigin> {
+  private sessionExternalThreads() {
+    return Promise.all([
+      this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT),
+      this.harness.snapshot(SlackThreads, BACKGROUND_CONTEXT),
+    ]);
+  }
+
+  private async sessionOriginAtRoot(
+    root: ConversationId,
+    external?: Awaited<ReturnType<Agent["sessionExternalThreads"]>>,
+  ): Promise<SessionOrigin> {
     if (root === this.adopted?.conversation && this.adopted.kind === "github") {
       if (this.adopted.thread !== undefined)
         return { kind: "github", review: this.adopted.thread.startsWith("review:") };
@@ -23587,10 +23639,7 @@ export class Agent extends DurableObject<Env> {
       return { kind: "github", review: readOnly };
     }
 
-    const [github, slack] = await Promise.all([
-      this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT),
-      this.harness.snapshot(SlackThreads, BACKGROUND_CONTEXT),
-    ]);
+    const [github, slack] = external ?? (await this.sessionExternalThreads());
 
     const thread = Object.entries(slack?.threads ?? {}).find(([, value]) => value.id === root);
 
