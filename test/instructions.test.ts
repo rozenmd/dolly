@@ -355,6 +355,260 @@ it("loads concurrent misses independently, caches absence until the hard TTL, an
   }
 });
 
+async function withReadClock(run: () => Promise<void>, randomValue = 0.5) {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const start = Date.now();
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => Date.now() - start);
+  const random = vi.spyOn(Math, "random").mockReturnValue(randomValue);
+
+  try {
+    await run();
+  } finally {
+    random.mockRestore();
+    clock.mockRestore();
+    vi.useRealTimers();
+  }
+}
+
+const unavailableRead = (message = "Service unavailable") =>
+  Object.assign(new Error(message), { status: 503 });
+
+const transientAttempt = { name: "Error", message: "Service unavailable", status: 503 };
+
+it.each([
+  [0, 300, 900],
+  [1, 500, 1_500],
+])("spaces both retries at random input %s", async (random, second, third) => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const starts: number[] = [];
+  vi.spyOn(binding, "get").mockImplementation(async () => {
+    starts.push(performance.now());
+    throw unavailableRead();
+  });
+
+  await withReadClock(async () => {
+    const result = readHeads({ INSTRUCTIONS: binding }, [global]);
+    await vi.advanceTimersByTimeAsync(third);
+    expect(starts).toEqual([0, second, third]);
+    expect(await result).toEqual({
+      kind: "unavailable",
+      reason: "storage_transient_exhausted",
+      storageRead: {
+        attempts: [transientAttempt, transientAttempt, transientAttempt],
+        attemptCount: 3,
+        elapsedMs: third,
+      },
+    });
+  }, random);
+});
+
+it("shortens both waits after a slow failed read without giving up either retry", async () => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const starts: number[] = [];
+  vi.spyOn(binding, "get").mockImplementation(async () => {
+    const attempt = starts.push(performance.now());
+
+    if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, 1_800));
+
+    if (attempt < 3) throw unavailableRead();
+
+    return null;
+  });
+
+  await withReadClock(async () => {
+    const result = readHeads({ INSTRUCTIONS: binding }, [global]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(starts).toEqual([0, 1_900, 1_950]);
+    expect(await result).toEqual(new Map([[headMapKey(global, "AGENTS"), null]]));
+  });
+});
+
+it.each([2_000, 2_100])(
+  "does not wait or retry when the failed read takes %s ms",
+  async (elapsedMs) => {
+    const bucket = env.INSTRUCTIONS;
+    const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+
+    const reads = vi.spyOn(binding, "get").mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, elapsedMs));
+      throw unavailableRead("Last read error");
+    });
+
+    await withReadClock(async () => {
+      const settled = vi.fn();
+      const result = readHeads({ INSTRUCTIONS: binding }, [global]).then(settled);
+      await vi.advanceTimersByTimeAsync(elapsedMs);
+      expect(reads).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(settled).toHaveBeenCalledExactlyOnceWith({
+        kind: "unavailable",
+        reason: "storage_transient_exhausted",
+        storageRead: {
+          attempts: [{ ...transientAttempt, message: "Last read error" }],
+          attemptCount: 1,
+          elapsedMs,
+        },
+      });
+      await result;
+    });
+  },
+);
+
+function expectRecovery(
+  warnCalls: unknown[][],
+  attempts: unknown[],
+  attemptCount: number,
+  elapsedMs: number,
+) {
+  expect(warnCalls).toEqual([[expect.any(String)]]);
+  const row: unknown = JSON.parse(String(warnCalls[0]?.[0]));
+  expect(row).toEqual({
+    event: "instruction_read_recovered",
+    storageRead: { attempts, attemptCount, elapsedMs },
+  });
+}
+
+it.each([
+  [1, 0],
+  [2, 400],
+  [3, 1_200],
+])("uses a new head on try %s and logs only if it recovered", async (attempt, elapsedMs) => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+
+  const saved = await writeFile(env, global, "AGENTS", {
+    base: null,
+    reason: "Fixture edit",
+    text: "Fixture content",
+    actor,
+  });
+
+  if (saved.kind !== "ok") throw new Error("Expected a committed head");
+  const head = await bucket.get(globalHead);
+  expect(head).not.toBeNull();
+  const reads = vi.spyOn(binding, "get").mockResolvedValue(head);
+
+  const failures = [
+    unavailableRead(`Cannot read ${globalHead}; conversationId=42`),
+    Object.assign(new Error("Read timed out"), { code: "ETIMEDOUT" }),
+  ];
+
+  for (const failure of failures.slice(0, attempt - 1)) reads.mockRejectedValueOnce(failure);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  try {
+    await withReadClock(async () => {
+      const result = readHeads({ INSTRUCTIONS: binding }, [global]);
+      await vi.advanceTimersByTimeAsync(elapsedMs);
+      expect(await result).toEqual(new Map([[headMapKey(global, "AGENTS"), saved.head]]));
+      expect(reads).toHaveBeenCalledTimes(attempt);
+
+      if (attempt === 1) {
+        expect(warn).not.toHaveBeenCalled();
+      } else {
+        const attempts = [
+          { ...transientAttempt, message: "Cannot read [redacted instruction key]; [redacted id]" },
+          { name: "Error", message: "Read timed out", code: "ETIMEDOUT" },
+        ].slice(0, attempt - 1);
+
+        expectRecovery(warn.mock.calls, attempts, attempt, elapsedMs);
+      }
+    });
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it.each(["missing", "not modified"])("logs recovery when the result is %s", async (outcome) => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+
+  const options: Parameters<typeof readHeads>[2] = {
+    fresh: true,
+    files: new Map([[global, new Set<InstructionFile>(["AGENTS"])]]),
+  };
+
+  const read = () => readHeads({ INSTRUCTIONS: binding }, [global], options);
+  let revision: Revision | null = null;
+  let etag: string | undefined;
+
+  if (outcome === "not modified") {
+    const saved = await writeFile(env, global, "AGENTS", {
+      base: null,
+      reason: "Fixture edit",
+      text: "Fixture content",
+      actor,
+    });
+
+    if (saved.kind !== "ok") throw new Error("Expected a committed head");
+    revision = saved.head;
+    etag = (await bucket.head(globalHead))?.etag;
+    expect(etag).toBeDefined();
+    expect(await read()).toEqual(new Map([[headMapKey(global, "AGENTS"), revision]]));
+  }
+
+  const reads = vi.spyOn(binding, "get").mockRejectedValueOnce(unavailableRead());
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  try {
+    await withReadClock(async () => {
+      const result = read();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(await result).toEqual(new Map([[headMapKey(global, "AGENTS"), revision]]));
+
+      const args =
+        etag === undefined ? [globalHead] : [globalHead, { onlyIf: { etagDoesNotMatch: etag } }];
+
+      expect(reads.mock.calls).toEqual([args, args]);
+      expectRecovery(warn.mock.calls, [transientAttempt], 2, 400);
+    });
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it.each(["throwing logger", "awkward error"])(
+  "keeps the successful head despite a %s",
+  async (outcome) => {
+    const bucket = env.INSTRUCTIONS;
+    const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+
+    const error =
+      outcome === "throwing logger"
+        ? unavailableRead()
+        : new Proxy(unavailableRead(), {
+            getOwnPropertyDescriptor() {
+              throw new Error("Fixture descriptor failure");
+            },
+          });
+
+    const reads = vi.spyOn(binding, "get").mockResolvedValue(null).mockRejectedValueOnce(error);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {
+      if (outcome === "throwing logger") throw new Error("Fixture logging failure");
+    });
+
+    try {
+      await withReadClock(async () => {
+        const result = readHeads({ INSTRUCTIONS: binding }, [global]);
+        await vi.advanceTimersByTimeAsync(400);
+        expect(await result).toEqual(new Map([[headMapKey(global, "AGENTS"), null]]));
+        expect(reads).toHaveBeenCalledTimes(2);
+        expectRecovery(
+          warn.mock.calls,
+          [outcome === "throwing logger" ? transientAttempt : { name: "Other" }],
+          2,
+          400,
+        );
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  },
+);
+
 it("shares one retry budget across heads without skipping a later head's first read", async () => {
   const bucket = env.INSTRUCTIONS;
   const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
@@ -454,13 +708,13 @@ it("counts both backoffs for the refusing head without including a sibling in ba
       files: new Map([[scope, new Set<InstructionFile>(["AGENTS", "NOTES"])]]),
     });
 
-    await vi.advanceTimersByTimeAsync(250);
-    expect(readTimes).toEqual([0, 100]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(readTimes).toEqual([0, 400]);
     sibling.reject(new Error("Sibling read failed"));
     await vi.advanceTimersByTimeAsync(0);
     expect(random).toHaveBeenCalledTimes(3);
-    await vi.advanceTimersByTimeAsync(50);
-    expect(readTimes).toEqual([0, 100, 300]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(readTimes).toEqual([0, 400, 1_200]);
     expect(reads.mock.calls.map(([key]) => key)).toEqual([
       agentsHead,
       notesHead,
@@ -477,7 +731,7 @@ it("counts both backoffs for the refusing head without including a sibling in ba
           status,
         })),
         attemptCount: 3,
-        elapsedMs: 300,
+        elapsedMs: 1_200,
       },
     });
   } finally {
