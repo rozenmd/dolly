@@ -347,7 +347,7 @@ async function revalidate(
   else if (held && loaded.etag === held.etag) head = held;
   else throw new Error("Instruction ETag changed without a body");
 
-  if (failures.length > 0) {
+  if (failures.length > 0 && !budget.signal.aborted) {
     try {
       const elapsedMs = performance.now() - began;
       const storageRead = summarizeRead(failures, failures.length + 1, elapsedMs);
