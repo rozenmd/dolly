@@ -48,6 +48,7 @@ import {
   type RunBeginConfig,
 } from "../src/agent";
 import { READ_ONLY_TOOLS } from "../src/workspace";
+import { HOUR_KEY_PREFIX } from "../src/rows-meter";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -5483,6 +5484,20 @@ it.for(["manual", "webhook"] as const)(
       ...(origin === "webhook" && { webhook: true }),
     });
 
+    const isKeyBatch = Schema.is(Schema.Array(Schema.String));
+    const isEntries = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
+
+    const countNonMeterCalls = (calls: readonly (readonly unknown[])[]) =>
+      calls.filter(([input]) => {
+        if (Schema.is(Schema.String)(input)) return !input.startsWith(HOUR_KEY_PREFIX);
+
+        const keys = isKeyBatch(input) ? input : isEntries(input) ? Object.keys(input) : [];
+
+        return keys.length === 0 || keys.some((key) => !key.startsWith(HOUR_KEY_PREFIX));
+      }).length;
+
+    let closedHour: number | undefined;
+
     const count = await runInDurableObject(owner(), (agent, state) => {
       const harness = agent["harness"];
       const actual = harness.commit.bind(harness);
@@ -5495,16 +5510,25 @@ it.for(["manual", "webhook"] as const)(
 
       harness.commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
         commits++;
+        const isSettlement = String(work).includes("settleRunBySession");
+
+        if (isSettlement) {
+          const hourMs = 60 * 60_000;
+          const rows = agent["rows"];
+          closedHour = Math.floor(rows.snapshot().windowStart / hourMs) * hourMs - hourMs;
+          rows["windowStart"] = closedHour;
+        }
+
         const result = await actual(work, context);
 
-        if (String(work).includes("settleRunBySession")) settled = true;
+        if (isSettlement) settled = true;
 
         return result;
       };
 
       return () => ({
-        get: get.mock.calls.length,
-        put: put.mock.calls.length,
+        get: countNonMeterCalls(get.mock.calls),
+        put: countNonMeterCalls(put.mock.calls),
         snapshot: snapshot.mock.calls.length,
         commit: commits,
         rows: sql.mock.results.reduce((rows, result) => rows + (result.value?.rowsWritten ?? 0), 0),
@@ -5526,6 +5550,14 @@ it.for(["manual", "webhook"] as const)(
     expect(count()).toEqual({ get: 13, put: 0, snapshot: 3, commit: 2, rows: 227, settled: false });
     await expect.poll(() => count().settled, { timeout: 3_000 }).toBe(true);
     expect(count()).toEqual({ get: 19, put: 4, snapshot: 6, commit: 3, rows: 324, settled: true });
+
+    if (closedHour === undefined) throw new Error("missing simulated meter rollover");
+
+    expect(
+      await stored("owner", `${HOUR_KEY_PREFIX}${new Date(closedHour).toISOString()}`),
+    ).toMatchObject({
+      hour: closedHour,
+    });
   },
 );
 
