@@ -352,6 +352,17 @@ it("uses an owner fallback saved as Opus 5.5 when its primary is disconnected", 
   await sentTo("Run the migrated owner fallback", opus);
 });
 
+const storedAgentModel = (id: string) =>
+  runInDurableObject(owner(), async (agent, state) => {
+    const conversation = await state.storage.get<ConversationId>(`session:${id}`);
+
+    if (!conversation) throw new Error("Missing saved session fixture conversation");
+
+    const doc = await agent["harness"].snapshot(AgentDoc, conversation, BACKGROUND_CONTEXT);
+
+    return doc?.model?.modelId;
+  });
+
 it("starts the next turn on 5.6 without rewriting the session's historical 5.5 answer", async () => {
   const { id } = await create("claude-sonnet-5-5");
   await seedSession(id, { agentModel: oldOpus, history: true });
@@ -373,6 +384,7 @@ it("starts the next turn on 5.6 without rewriting the session's historical 5.5 a
         }),
       ]),
     );
+  expect(await storedAgentModel(id)).toBe(oldOpus);
 });
 
 it.each(["workerModel", "workerFallbackModel"])(
@@ -742,7 +754,7 @@ it("reports Opus 5.6 for a saved 5.5 session in the dolly list_sessions tool", a
   await expect.poll(() => result?.sessions?.find((row) => row.id === id)?.model).toBe(opus);
 });
 
-it("accepts the prompt and uses Opus 5.6 when the lazy model rewrite cannot commit", async () => {
+it("runs a saved Opus 5.5 session on 5.6 without rewriting its stored model", async () => {
   const { id } = await create("claude-sonnet-5-5");
   await seedSession(id, { agentModel: oldOpus });
 
@@ -753,7 +765,6 @@ it("accepts the prompt and uses Opus 5.6 when the lazy model rewrite cannot comm
         AND NEW.document_id IN (SELECT id FROM documents WHERE json_extract(record, '$.kind') = 'pi.agent')
       BEGIN SELECT RAISE(ABORT, 'test rejected Opus alias rewrite'); END`);
   });
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
   try {
     await send(id, "Continue despite the Opus storage fault");
@@ -761,17 +772,8 @@ it("accepts the prompt and uses Opus 5.6 when the lazy model rewrite cannot comm
     await expect
       .poll(async () => JSON.stringify(await transcript(id)))
       .toContain("Claude finished");
-    await runInDurableObject(owner(), async (agent, state) => {
-      const conversation = await state.storage.get<ConversationId>(`session:${id}`);
 
-      if (!conversation) throw new Error("Missing failed rewrite fixture conversation");
-
-      const doc = await agent["harness"].snapshot(AgentDoc, conversation, BACKGROUND_CONTEXT);
-      expect(doc?.model?.modelId).toBe(oldOpus);
-    });
-    expect(
-      warn.mock.calls.some((args) => JSON.stringify(args).includes("model_alias_rewrite_failed")),
-    ).toBe(true);
+    expect(await storedAgentModel(id)).toBe(oldOpus);
   } finally {
     await runInDurableObject(owner(), (_, state) =>
       state.storage.sql.exec("DROP TRIGGER test_reject_alias_rewrite"),
