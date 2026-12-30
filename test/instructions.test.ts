@@ -601,6 +601,42 @@ it.each(["missing", "not modified"])("logs recovery when the result is %s", asyn
   }
 });
 
+it("does not log recovery when the request is cancelled after the retried get resolves", async () => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const controller = new AbortController();
+  const cancelled = new Error("Fixture request was cancelled");
+
+  const reads = vi
+    .spyOn(binding, "get")
+    .mockRejectedValueOnce(unavailableRead())
+    .mockImplementationOnce(async () => {
+      queueMicrotask(() => queueMicrotask(() => controller.abort(cancelled)));
+
+      return null;
+    });
+
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  try {
+    await withReadClock(async () => {
+      const result = readHeads({ INSTRUCTIONS: binding }, [global], {
+        fresh: true,
+        files: new Map([[global, new Set<InstructionFile>(["AGENTS"])]]),
+        signal: controller.signal,
+      });
+
+      const rejection = expect(result).rejects.toBe(cancelled);
+      await vi.advanceTimersByTimeAsync(400);
+      await rejection;
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(warn).not.toHaveBeenCalled();
+    });
+  } finally {
+    warn.mockRestore();
+  }
+});
+
 it.each(["throwing logger", "awkward error"])(
   "keeps the successful head despite a %s",
   async (outcome) => {
