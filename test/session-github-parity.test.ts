@@ -937,6 +937,9 @@ const visibilityByName = () =>
 const fixtureSha = "b".repeat(40);
 const fixtureFile = "fixture.txt";
 const fixtureLog = "Fixture log line";
+const publicMissingFile = "catalog-entry.txt";
+const cachedImage = "https://assets.example/fixture-scoped.png";
+const freshImage = "https://assets.example/fixture-public.png";
 const reviewComment = { id: 61, body: "Fixture thread", path: fixtureFile, line: 1 };
 
 function scopeGitHub() {
@@ -1082,7 +1085,13 @@ function scopeGitHub() {
 
     const content = `Fixture file in ${repository}`;
 
-    if (suffix === `/contents/${fixtureFile}`)
+    if (
+      suffix === `/contents/${publicMissingFile}` &&
+      authorization !== `Bearer repo:${repository}`
+    )
+      return missing();
+
+    if (suffix === `/contents/${fixtureFile}` || suffix === `/contents/${publicMissingFile}`)
       return Response.json({
         type: "file",
         path: fixtureFile,
@@ -1099,6 +1108,9 @@ function scopeGitHub() {
       return Response.json([
         {
           ...reviewComment,
+          ...(repository === PUBLIC_REPO && {
+            body: `![Fixture](${authorization === `Bearer repo:${repository}` ? cachedImage : freshImage})`,
+          }),
           commit_id: sha,
           user: { login: "dolly-test[bot]" },
           created_at: "2026-01-01T00:00:00Z",
@@ -1122,7 +1134,8 @@ function scopeGitHub() {
     if (suffix === "/actions/jobs/123") return Response.json(job);
 
     if (suffix === "/actions/jobs/123/logs")
-      return authorization === `Bearer repo:${repository}`
+      return authorization === `Bearer repo:${repository}` ||
+        (repository === PUBLIC_REPO && authorization === "Bearer installation-7")
         ? new Response(null, {
             status: 302,
             headers: { Location: "https://results.example/fixture-log" },
@@ -1218,8 +1231,9 @@ const workspaceCall = (action: string, repository?: string): ScopeCall => ({
 });
 
 function mockFixtureCheckout() {
-  vi.spyOn(Sandbox.prototype, "prepareSettled").mockImplementation(
-    async ({ repository, ref, branch }) => ({
+  return vi
+    .spyOn(Sandbox.prototype, "prepareSettled")
+    .mockImplementation(async ({ repository, ref, branch }) => ({
       prepared: {
         repository,
         ref,
@@ -1227,8 +1241,7 @@ function mockFixtureCheckout() {
         setup: { state: "ready", updatedAt: 0 },
         restored: undefined,
       },
-    }),
-  );
+    }));
 }
 
 const fixturePapercut = "Fixture setup did not create a local directory";
@@ -1994,3 +2007,151 @@ for (const hosted of [false, true]) {
       .toEqual(saved.workspace);
   }, 60_000);
 }
+
+it("keeps a missing public file and its diagnosis on the public read route", async () => {
+  const fixture = scopeGitHub();
+
+  await setupScope(fixture, true);
+
+  const calls = [gitHubCall("read_file", PUBLIC_REPO, { path: publicMissingFile, ref: "main" })];
+  const windows = scopeScript(fixture, calls);
+  const self = await deliverScopeReview();
+  const [result] = await scopeResults(self, calls.length);
+  const requests = windows[0] ?? [];
+  const metadata = `/repos/${PUBLIC_REPO}`;
+
+  expect.soft(reply(result)).toMatchObject({ ok: false, code: "not_found" });
+  expect.soft(fixture.otherCredentials(requests, REPOSITORY)).toEqual([]);
+  expect
+    .soft(
+      requests
+        .filter((item) => item.repository === PUBLIC_REPO)
+        .map(({ path, authorization }) => [path, authorization]),
+    )
+    .toEqual([
+      [metadata, "Bearer installation-7"],
+      [`${metadata}/contents/${publicMissingFile}`, "Bearer installation-7"],
+      [metadata, "Bearer installation-7"],
+    ]);
+}, 60_000);
+
+it("reads a public job and downloads its log without a repository grant", async () => {
+  const fixture = scopeGitHub();
+
+  await setupScope(fixture, true);
+
+  const calls = [gitHubCall("read_job_log", PUBLIC_REPO, { job_id: 123 })];
+  const windows = scopeScript(fixture, calls);
+  const self = await deliverScopeReview();
+  const [result] = await scopeResults(self, calls.length);
+  const requests = windows[0] ?? [];
+  const root = `/repos/${PUBLIC_REPO}`;
+
+  expect.soft(reply(result)).toMatchObject({ ok: true, result: { kind: "job_log" } });
+  expect.soft(result?.text).toContain(fixtureLog);
+  expect.soft(fixture.otherCredentials(requests, REPOSITORY)).toEqual([]);
+  expect
+    .soft(
+      requests
+        .filter((item) => item.repository === PUBLIC_REPO || item.path === "/fixture-log")
+        .map(({ path, authorization }) => [path, authorization]),
+    )
+    .toEqual([
+      [root, "Bearer installation-7"],
+      [`${root}/actions/jobs/123`, "Bearer installation-7"],
+      [`${root}/actions/jobs/123/logs`, "Bearer installation-7"],
+      ["/fixture-log", null],
+    ]);
+}, 60_000);
+
+it("reads public comments and images without reusing a scoped conversation", async () => {
+  const fixture = scopeGitHub();
+
+  fixture.visibility.set(PUBLIC_REPO, "private");
+  await setupScope(fixture, false);
+
+  const home = new Home("owner");
+  const seed = scopeScript(fixture, [pullCall("list_pull_request_comments", PUBLIC_REPO)]);
+
+  await home.startWeb("Read the fixture comments", { answer: done });
+
+  const [original] = await home.toolResults();
+  const snapshot = Schema.decodeUnknownSync(CommentCursorReply)(original?.text);
+  const cursor = snapshot.result.data.cursor;
+  const commentsPath = `/repos/${PUBLIC_REPO}/pulls/8/comments`;
+
+  expect(original?.text).toContain(cachedImage);
+  expect(seed[0]).toContainEqual(
+    expect.objectContaining({ path: commentsPath, authorization: `Bearer repo:${PUBLIC_REPO}` }),
+  );
+  fixture.visibility.set(PUBLIC_REPO, "public");
+
+  const calls = [
+    pullCall("list_pull_request_comments", PUBLIC_REPO, { cursor, next_page: cursor }),
+    pullCall("list_pull_request_images", PUBLIC_REPO),
+    pullCall("list_pull_request_comments", PUBLIC_REPO),
+  ];
+
+  const windows = scopeScript(fixture, calls);
+  const review = await deliverScopeReview();
+  const results = await scopeResults(review, calls.length);
+
+  refused(results[0]);
+  expect.soft(reply(results[1])).toMatchObject({ ok: true });
+  expect.soft(reply(results[2])).toMatchObject({ ok: true });
+
+  for (const [index, result] of results.entries()) {
+    expect.soft(result.text).not.toContain(cachedImage);
+    expect.soft(fixture.otherCredentials(windows[index] ?? [], REPOSITORY)).toEqual([]);
+  }
+
+  expect.soft(results[1]?.text).toContain(freshImage);
+  expect.soft(results[2]?.text).toContain(freshImage);
+  expect
+    .soft(windows[1])
+    .toContainEqual(
+      expect.objectContaining({ path: commentsPath, authorization: "Bearer installation-7" }),
+    );
+}, 60_000);
+
+it("runs the first sandbox action in the reviewed checkout despite an active attachment", async () => {
+  const fixture = scopeGitHub();
+  const prepare = mockFixtureCheckout();
+
+  const run = vi
+    .spyOn(Sandbox.prototype, "run")
+    .mockResolvedValue({ stdout: "## fixture status", stderr: "", exitCode: 0 });
+
+  await setupScope(fixture, true);
+  scopeScript(fixture, []);
+
+  const review = await deliverScopeReview();
+
+  await scopeResults(review, 0);
+  await inReviewWorkspace(review, (harness, id) =>
+    harness.commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, id);
+
+      selectRepository(
+        workspace,
+        { action: "attach", repository: PRIVATE_REPO, ref: "main" },
+        String(id),
+      );
+    }, BACKGROUND_CONTEXT),
+  );
+  prepare.mockClear();
+  run.mockClear();
+  scopeScript(fixture, [workspaceCall("status")]);
+
+  const stub = hostingId(review.id, review.hosted);
+
+  expect(
+    await stub.prompt(review.id, "Show the fixture checkout status", crypto.randomUUID()),
+  ).toBeDefined();
+
+  const [result] = await scopeResults(review, 1);
+
+  expect.soft(reply(result)).toMatchObject({ exitCode: 0, stdout: "## fixture status" });
+  expect.soft(prepare.mock.calls.map(([config]) => config.repository)).toEqual([REPOSITORY]);
+  expect.soft(run.mock.calls).toEqual([["git status --short --branch"]]);
+}, 60_000);
