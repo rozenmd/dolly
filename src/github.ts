@@ -66,6 +66,7 @@ import {
 } from "./github-comments";
 import type { Env } from "./env";
 import {
+  isPublic,
   privacyRefusal,
   privateMentions,
   redactPrivate,
@@ -908,6 +909,7 @@ type ThreadState = { resolved: boolean; outdated: boolean };
 
 type CommentSnapshot = {
   repository: string;
+  publicOnly: boolean;
   number: number;
   filter: "all" | "unresolved";
   expires: number;
@@ -1287,6 +1289,7 @@ export type CommentReaction = "eyes" | "rocket";
 type PullRequestEdit = { title?: string; body?: string };
 
 export type ExecuteOptions = {
+  reviewRestriction?: { repository: string | null };
   ownThreadsOnly?: boolean;
   head?: string;
   onPullOpened?: (nodeId: string | undefined) => void;
@@ -1827,18 +1830,39 @@ function makeGitHub(
     return visibilityOf(repo);
   });
 
+  const reviewedRepositoryIsNonPublic = Effect.fn("GitHub.reviewedRepositoryIsNonPublic")(
+    function* (repository: string) {
+      const token = yield* tokenFor(yield* read(), repository, "read");
+
+      const repo = yield* api(`/repos/${repository}`, token).pipe(
+        Effect.flatMap(decode(RepoVisibility)),
+      );
+
+      return (
+        repo.visibility === "private" ||
+        repo.visibility === "internal" ||
+        (repo.visibility == null && repo.private)
+      );
+    },
+  );
+
   const publicWriteRefusal = Effect.fn("GitHub.publicWriteRefusal")(function* (
     repository: string,
     token: string,
     where: string,
     texts: readonly (string | undefined)[],
+    hideNames: boolean,
   ) {
     const text = texts.filter((value) => value !== undefined).join("\n");
 
     if (!text || (yield* repositoryVisibility(repository, token)) !== "public") return undefined;
     const names = privateMentions(text, repository, yield* knownRepositories());
 
-    return names.length ? privacyRefusal(repository, where, names) : undefined;
+    return names.length
+      ? hideNames
+        ? `Nothing was written: this ${where} names a repository that isn't public. Rewrite it without referring to repositories that aren't public, then try again.`
+        : privacyRefusal(repository, where, names)
+      : undefined;
   });
 
   const publicWriteContext = Effect.fn("GitHub.publicWriteContext")(function* (repository: string) {
@@ -2469,30 +2493,46 @@ function makeGitHub(
       );
     }).pipe(Effect.withSpan("GitHub.publicApi"));
 
-  const readWith = <A>(repository: string, path: string, get: Get<A>) =>
-    publicApi(repository, path, get).pipe(
-      Effect.catchTag("OperationError", (error) =>
-        Effect.gen(function* () {
-          const status = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(
-            error.details,
-          );
+  const verifiedPublicToken = Effect.fn("GitHub.verifiedPublicToken")(function* (
+    repository: string,
+  ) {
+    const token = yield* publicReadToken;
 
-          if (
-            Option.isNone(status) ||
-            status.value.status !== 404 ||
-            !(yield* accountAllowed(repository.split("/")[0]))
-          )
-            return yield* Effect.fail(error);
-
-          const token = yield* tokenFor(yield* read(), repository, "read");
-
-          return yield* get(path, token);
-        }),
-      ),
-      Effect.withSpan("GitHub.readApi"),
+    const metadata = yield* api(`/repos/${repository}`, token).pipe(
+      Effect.flatMap(decode(RepoVisibility)),
+      Effect.option,
     );
 
-  const readApi = (repository: string, path: string) => readWith(repository, path, json);
+    return Option.isSome(metadata) && isPublic(metadata.value) ? token : undefined;
+  });
+
+  const readWith = <A>(repository: string, path: string, get: Get<A>, verifiedToken?: string) =>
+    verifiedToken !== undefined
+      ? get(path, verifiedToken)
+      : publicApi(repository, path, get).pipe(
+          Effect.catchTag("OperationError", (error) =>
+            Effect.gen(function* () {
+              const status = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(
+                error.details,
+              );
+
+              if (
+                Option.isNone(status) ||
+                status.value.status !== 404 ||
+                !(yield* accountAllowed(repository.split("/")[0]))
+              )
+                return yield* Effect.fail(error);
+
+              const token = yield* tokenFor(yield* read(), repository, "read");
+
+              return yield* get(path, token);
+            }),
+          ),
+          Effect.withSpan("GitHub.readApi"),
+        );
+
+  const readApi = (repository: string, path: string, verifiedToken?: string) =>
+    readWith(repository, path, json, verifiedToken);
 
   const objectJson: Get<unknown> = (path, token) =>
     api(path, token).pipe(
@@ -2509,15 +2549,17 @@ function makeGitHub(
       ),
     );
 
-  const readObject = (repository: string, path: string) => readWith(repository, path, objectJson);
+  const readObject = (repository: string, path: string, verifiedToken?: string) =>
+    readWith(repository, path, objectJson, verifiedToken);
 
   const readBatch = (
     repository: string,
     path: string,
     perPage: number,
     page: number,
+    verifiedToken?: string,
   ): Effect.Effect<readonly unknown[], OperationError> =>
-    readApi(repository, `${path}?per_page=${perPage}&page=${page}`).pipe(
+    readApi(repository, `${path}?per_page=${perPage}&page=${page}`, verifiedToken).pipe(
       Effect.flatMap(decode(Schema.Array(Schema.Unknown))),
       Effect.catchTag("OperationError", (error) =>
         !error.message.startsWith("Provider response exceeds") || perPage === 1
@@ -2527,7 +2569,13 @@ function makeGitHub(
               const items: unknown[] = [];
 
               for (let part = 1; part <= 10; part++) {
-                const batch = yield* readBatch(repository, path, smaller, (page - 1) * 10 + part);
+                const batch = yield* readBatch(
+                  repository,
+                  path,
+                  smaller,
+                  (page - 1) * 10 + part,
+                  verifiedToken,
+                );
 
                 items.push(...batch);
 
@@ -2539,11 +2587,15 @@ function makeGitHub(
       ),
     );
 
-  const readPaged = Effect.fn("GitHub.readPaged")(function* (repository: string, path: string) {
+  const readPaged = Effect.fn("GitHub.readPaged")(function* (
+    repository: string,
+    path: string,
+    verifiedToken?: string,
+  ) {
     const items: unknown[] = [];
 
     for (let page = 1; ; page++) {
-      const batch = yield* readBatch(repository, path, 100, page);
+      const batch = yield* readBatch(repository, path, 100, page, verifiedToken);
 
       items.push(...batch);
 
@@ -2554,6 +2606,7 @@ function makeGitHub(
   const threadStates = Effect.fn("GitHub.threadStates")(function* (
     repository: string,
     number: number,
+    verifiedToken?: string,
   ) {
     const [owner = "", name = ""] = repository.split("/");
 
@@ -2585,10 +2638,11 @@ function makeGitHub(
         return states;
       }).pipe(Effect.catch(() => Effect.succeed(undefined)));
 
-    const publicToken = yield* publicReadToken;
+    const publicToken = verifiedToken ?? (yield* publicReadToken);
     const viaPublic = publicToken ? yield* query(publicToken) : undefined;
 
-    if (viaPublic || !(yield* accountAllowed(owner))) return viaPublic;
+    if (verifiedToken !== undefined || viaPublic || !(yield* accountAllowed(owner)))
+      return viaPublic;
 
     return yield* read().pipe(
       Effect.flatMap((connected) => tokenFor(connected, repository, "read")),
@@ -2617,21 +2671,22 @@ function makeGitHub(
     repository: string,
     number: number,
     filter: "all" | "unresolved",
+    verifiedToken?: string,
   ) {
     const root = `/repos/${repository}`;
 
     const [discussion, inline, reviews, states] = yield* Effect.all(
       [
-        readPaged(repository, `${root}/issues/${number}/comments`).pipe(
+        readPaged(repository, `${root}/issues/${number}/comments`, verifiedToken).pipe(
           Effect.flatMap(decode(Schema.Array(IssueComment))),
         ),
-        readPaged(repository, `${root}/pulls/${number}/comments`).pipe(
+        readPaged(repository, `${root}/pulls/${number}/comments`, verifiedToken).pipe(
           Effect.flatMap(decode(Schema.Array(InlineComment))),
         ),
-        readPaged(repository, `${root}/pulls/${number}/reviews`).pipe(
+        readPaged(repository, `${root}/pulls/${number}/reviews`, verifiedToken).pipe(
           Effect.flatMap(decode(Schema.Array(Review))),
         ),
-        threadStates(repository, number),
+        threadStates(repository, number, verifiedToken),
       ],
       { concurrency: "unbounded" },
     );
@@ -2763,6 +2818,7 @@ function makeGitHub(
 
     return {
       repository: repository.toLowerCase(),
+      publicOnly: verifiedToken !== undefined,
       number,
       filter,
       expires: Date.now() + COMMENTS_SNAPSHOT_MS,
@@ -2792,9 +2848,17 @@ function makeGitHub(
     }
   };
 
-  const renderedImages = (repository: string, number: number, placement: ImagePlacement) =>
-    readWith(repository, renderedPath(repository, number, placement), (path, token) =>
-      api(path, token, undefined, "GET", renderedMediaType(placement.kind)),
+  const renderedImages = (
+    repository: string,
+    number: number,
+    placement: ImagePlacement,
+    verifiedToken?: string,
+  ) =>
+    readWith(
+      repository,
+      renderedPath(repository, number, placement),
+      (path, token) => api(path, token, undefined, "GET", renderedMediaType(placement.kind)),
+      verifiedToken,
     ).pipe(
       Effect.flatMap(
         decode(Schema.Struct({ body_html: Schema.optional(Schema.NullOr(Schema.String)) })),
@@ -3141,8 +3205,39 @@ function makeGitHub(
     return problems;
   });
 
-  const execute = (input: typeof GitHubRequest.Type, options: ExecuteOptions = {}) =>
-    executeOperation(input, options).pipe(
+  const reviewRepositoryRefusal = {
+    ok: false as const,
+    code: "review_repository_scope",
+    message:
+      "Automatic reviews can only access the reviewed repository and repositories GitHub confirms are public.",
+  };
+
+  const execute = Effect.fn("GitHub.execute")(function* (
+    input: typeof GitHubRequest.Type,
+    options: ExecuteOptions = {},
+  ) {
+    const op = input.operation;
+    const restriction = options.reviewRestriction;
+    let verifiedToken: string | undefined;
+
+    if (restriction) {
+      if (op.action === "repositories")
+        return {
+          ok: true as const,
+          result: {
+            kind: "repositories" as const,
+            repositories: restriction.repository ? [restriction.repository] : [],
+          },
+        };
+
+      if (op.repository.toLowerCase() !== restriction.repository) {
+        verifiedToken = yield* verifiedPublicToken(op.repository);
+
+        if (verifiedToken === undefined) return reviewRepositoryRefusal;
+      }
+    }
+
+    return yield* executeOperation(input, options, verifiedToken).pipe(
       Effect.catchTag("OperationError", (error) => {
         const missing = missingObject(input.operation);
 
@@ -3154,28 +3249,33 @@ function makeGitHub(
           return Effect.fail(error);
         const repository = input.operation.repository;
 
-        return readApi(repository, `/repos/${repository}`).pipe(
+        return readApi(repository, `/repos/${repository}`, verifiedToken).pipe(
           Effect.matchEffect({
             onFailure: () => Effect.fail(error),
             onSuccess: () => Effect.succeed(guidance("not_found", missing)),
           }),
         );
       }),
-      Effect.withSpan("GitHub.execute"),
     );
+  });
 
   const executeOperation = Effect.fn("GitHub.executeOperation")(function* (
     input: typeof GitHubRequest.Type,
-    options: ExecuteOptions = {},
+    options: ExecuteOptions,
+    verifiedToken: string | undefined,
   ): Effect.fn.Return<typeof GitHubReply.Type, OperationError> {
     const op = input.operation;
+    const readJson = (repository: string, path: string) => readApi(repository, path, verifiedToken);
+
+    const readJsonObject = (repository: string, path: string) =>
+      readObject(repository, path, verifiedToken);
 
     if (op.action === "read_file") {
       const encoded = op.path.split("/").map(encodeURIComponent).join("/");
       const ref = encodeURIComponent(op.ref);
       const range = { offset: op.offset, limit: op.limit };
 
-      const response = yield* readObject(
+      const response = yield* readJsonObject(
         op.repository,
         `/repos/${op.repository}/contents/${encoded}?ref=${ref}`,
       ).pipe(
@@ -3213,7 +3313,7 @@ function makeGitHub(
             : yield* Effect.gen(function* () {
                 const parent = op.path.split("/").slice(0, -1).map(encodeURIComponent).join("/");
 
-                const listing = yield* readObject(
+                const listing = yield* readJsonObject(
                   op.repository,
                   `/repos/${op.repository}/contents/${parent}?ref=${ref}`,
                 ).pipe(Effect.flatMap(decode(BlobListing)));
@@ -3234,6 +3334,7 @@ function makeGitHub(
           op.repository,
           `/repos/${op.repository}/git/blobs/${blob.sha}`,
           rawWindow(range),
+          verifiedToken,
         );
 
         return {
@@ -3261,7 +3362,7 @@ function makeGitHub(
 
       const directory = (op.path ?? "").split("/").map(encodeURIComponent).join("/");
 
-      const listing = yield* readObject(
+      const listing = yield* readJsonObject(
         op.repository,
         `/repos/${op.repository}/contents/${directory}?ref=${encodeURIComponent(op.ref)}`,
       ).pipe(
@@ -3307,7 +3408,7 @@ function makeGitHub(
     }
 
     if (op.action === "read_pull_request") {
-      const pull = yield* readObject(
+      const pull = yield* readJsonObject(
         op.repository,
         `/repos/${op.repository}/pulls/${op.number}`,
       ).pipe(Effect.flatMap(decode(PullDetails)));
@@ -3351,7 +3452,7 @@ function makeGitHub(
     if (op.action === "list_pull_request_files") {
       const page = op.page ?? 1;
 
-      const files = yield* readObject(
+      const files = yield* readJsonObject(
         op.repository,
         `/repos/${op.repository}/pulls/${op.number}/files?per_page=${FILES_PER_PAGE}&page=${page}`,
       ).pipe(Effect.flatMap(decode(Schema.Array(PullFile))));
@@ -3377,7 +3478,7 @@ function makeGitHub(
       let held = op.cursor ? commentSnapshots.get(op.cursor) : undefined;
       const refresh = storage.refreshBorrowed;
 
-      if (op.cursor && held !== undefined && refresh !== undefined) {
+      if (verifiedToken === undefined && op.cursor && held !== undefined && refresh !== undefined) {
         yield* attempt("github.borrowed.refresh", () => refresh());
 
         if (!(yield* accountAllowed(op.repository.split("/")[0])))
@@ -3389,6 +3490,7 @@ function makeGitHub(
       if (
         op.cursor &&
         (!held ||
+          (verifiedToken !== undefined && !held.publicOnly) ||
           held.repository !== op.repository.toLowerCase() ||
           held.number !== op.number ||
           (op.filter !== undefined && op.filter !== held.filter))
@@ -3400,7 +3502,9 @@ function makeGitHub(
         });
 
       const cursor = op.cursor ?? crypto.randomUUID();
-      const snapshot = held ?? (yield* readComments(op.repository, op.number, op.filter ?? "all"));
+
+      const snapshot =
+        held ?? (yield* readComments(op.repository, op.number, op.filter ?? "all", verifiedToken));
 
       commentSnapshots.set(cursor, snapshot);
       keepComment(`${op.repository.toLowerCase()}#${op.number}`, snapshot);
@@ -3430,11 +3534,14 @@ function makeGitHub(
       const key = `${op.repository.toLowerCase()}#${op.number}`;
       const held = lastComments.get(key);
 
-      const conversation = held ?? (yield* readComments(op.repository, op.number, "all"));
+      const conversation =
+        held && (verifiedToken === undefined || held.publicOnly)
+          ? held
+          : yield* readComments(op.repository, op.number, "all", verifiedToken);
 
       keepComment(key, conversation);
 
-      const pull = yield* readObject(
+      const pull = yield* readJsonObject(
         op.repository,
         `/repos/${op.repository}/pulls/${op.number}`,
       ).pipe(Effect.flatMap(decode(PullDetails)));
@@ -3470,7 +3577,7 @@ function makeGitHub(
         yield* Effect.forEach(
           [...placements],
           ([id, placement]) =>
-            renderedImages(op.repository, op.number, placement).pipe(
+            renderedImages(op.repository, op.number, placement, verifiedToken).pipe(
               Effect.map((urls) => [id, urls] as const),
             ),
           { concurrency: 2 },
@@ -3524,15 +3631,15 @@ function makeGitHub(
     if (op.action === "read_pull_request_checks") {
       const root = `/repos/${op.repository}`;
 
-      const pull = yield* readObject(op.repository, `${root}/pulls/${op.number}`).pipe(
+      const pull = yield* readJsonObject(op.repository, `${root}/pulls/${op.number}`).pipe(
         Effect.flatMap(decode(PullDetails)),
       );
 
       const [runs, status] = yield* Effect.all([
-        readApi(op.repository, `${root}/commits/${pull.head.sha}/check-runs?per_page=100`).pipe(
+        readJson(op.repository, `${root}/commits/${pull.head.sha}/check-runs?per_page=100`).pipe(
           Effect.flatMap(decode(CheckRuns)),
         ),
-        readApi(op.repository, `${root}/commits/${pull.head.sha}/status`).pipe(
+        readJson(op.repository, `${root}/commits/${pull.head.sha}/status`).pipe(
           Effect.flatMap(decode(CombinedStatus)),
         ),
       ]);
@@ -3572,7 +3679,7 @@ function makeGitHub(
       const scope =
         op.workflow === undefined ? root : `${root}/workflows/${encodeURIComponent(op.workflow)}`;
 
-      const listing = yield* readObject(op.repository, `${scope}/runs?${query}`).pipe(
+      const listing = yield* readJsonObject(op.repository, `${scope}/runs?${query}`).pipe(
         Effect.flatMap(decode(ActionsRuns)),
       );
 
@@ -3598,7 +3705,7 @@ function makeGitHub(
     }
 
     if (op.action === "list_workflow_jobs") {
-      const listing = yield* readObject(
+      const listing = yield* readJsonObject(
         op.repository,
         `/repos/${op.repository}/actions/runs/${op.run_id}/jobs?filter=latest&per_page=100`,
       ).pipe(Effect.flatMap(decode(ActionsJobs)));
@@ -3629,7 +3736,7 @@ function makeGitHub(
     }
 
     if (op.action === "read_job_log") {
-      const found = yield* readObject(
+      const found = yield* readJsonObject(
         op.repository,
         `/repos/${op.repository}/actions/jobs/${op.job_id}`,
       ).pipe(
@@ -3639,7 +3746,7 @@ function makeGitHub(
         Effect.catchTag("OperationError", (error) =>
           Option.isNone(objectNotFound(error.details))
             ? Effect.fail(error)
-            : readApi(op.repository, `/repos/${op.repository}/check-runs/${op.job_id}`).pipe(
+            : readJson(op.repository, `/repos/${op.repository}/check-runs/${op.job_id}`).pipe(
                 Effect.flatMap(decode(CheckRun)),
                 Effect.option,
                 Effect.flatMap((run) =>
@@ -3678,11 +3785,13 @@ function makeGitHub(
           message: `Job ${job.id} (${job.name}) is ${job.status}; GitHub serves its log once the job completes. Use wait_for, then read it again.`,
         };
 
-      const token = (yield* accountAllowed(op.repository.split("/")[0]))
-        ? yield* tokenFor(yield* read(), op.repository, "read").pipe(
-            Effect.catch(() => publicReadToken),
-          )
-        : yield* publicReadToken;
+      const token =
+        verifiedToken ??
+        ((yield* accountAllowed(op.repository.split("/")[0]))
+          ? yield* tokenFor(yield* read(), op.repository, "read").pipe(
+              Effect.catch(() => publicReadToken),
+            )
+          : yield* publicReadToken);
 
       const download = yield* downloadJobLog(op.repository, op.job_id, token, {
         offset: op.offset,
@@ -3713,7 +3822,9 @@ function makeGitHub(
           code: "job_log_unavailable",
           message:
             download.status === 403 || download.status === 401
-              ? `GitHub refused the log for job ${job.id} (HTTP ${download.status}). Logs need the Dolly GitHub App installed on ${op.repository} with Actions read access, and its owner in Settings → Accounts dolly can work in.`
+              ? verifiedToken !== undefined
+                ? `GitHub refused the public log for job ${job.id} (HTTP ${download.status}).`
+                : `GitHub refused the log for job ${job.id} (HTTP ${download.status}). Logs need the Dolly GitHub App installed on ${op.repository} with Actions read access, and its owner in Settings → Accounts dolly can work in.`
               : `GitHub returned HTTP ${download.status} for the log of job ${job.id}.`,
         };
 
@@ -3725,6 +3836,7 @@ function makeGitHub(
       };
     }
 
+    if (verifiedToken !== undefined) return reviewRepositoryRefusal;
     const connected = yield* read();
 
     const closeComment =
@@ -3740,6 +3852,7 @@ function makeGitHub(
         yield* tokenFor(connected, outgoing.repository, "write"),
         outgoing.where,
         outgoing.texts,
+        options.reviewRestriction !== undefined,
       );
 
       if (refusal) return { ok: false, code: "names_private_repository", message: refusal };
@@ -4880,6 +4993,7 @@ function makeGitHub(
     comment,
     authorize,
     publicWriteContext,
+    reviewedRepositoryIsNonPublic,
     visibilities,
   };
 }

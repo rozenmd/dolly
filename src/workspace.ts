@@ -243,9 +243,17 @@ function sandboxFor(state: WorkspaceState | null | undefined, config: WorkspaceC
   return state?.pin ? `${base}@${state.pin}` : base;
 }
 
-export function activeWorkspace(state: WorkspaceState | null | undefined, id: string) {
-  const config =
-    state?.attached?.find((item) => item.repository === state.activeRepository) ?? state?.config;
+export function activeWorkspace(
+  state: WorkspaceState | null | undefined,
+  id: string,
+  restriction?: { repository: string | null },
+) {
+  const config = restriction
+    ? [state?.config, ...(state?.attached ?? [])].find(
+        (item) => item?.repository.toLowerCase() === restriction.repository,
+      )
+    : (state?.attached?.find((item) => item.repository === state.activeRepository) ??
+      state?.config);
 
   if (!config) return null;
 
@@ -278,17 +286,19 @@ export function workspacePrompt(
   state: WorkspaceState | null | undefined,
 
   visibility: Readonly<Record<string, Visibility>> = {},
+  restriction?: { repository: string | null },
 ) {
-  const active = activeWorkspace(state, "context")?.config;
+  const active = activeWorkspace(state, "context", restriction)?.config;
+  const primary = restriction ? active : state?.config;
   const visible = (repository: string) => visibility[repository] ?? "unknown";
 
   const selection = {
-    primary: state?.config?.repository ?? null,
-    ...(state?.config && { primaryVisibility: visible(state.config.repository) }),
+    primary: primary?.repository ?? restriction?.repository ?? null,
+    ...(primary && { primaryVisibility: visible(primary.repository) }),
     active: active?.repository ?? null,
     ref: active?.ref ?? null,
     branch: active?.branch ?? null,
-    attached: (state?.attached ?? []).map((repo) => ({
+    attached: (restriction ? [] : (state?.attached ?? [])).map((repo) => ({
       repository: repo.repository,
       visibility: visible(repo.repository),
       ref: repo.ref,
@@ -299,14 +309,20 @@ export function workspacePrompt(
   return [
     "Repository selection for this session (configuration, not proof of GitHub access or a completed checkout):",
     JSON.stringify(selection),
-    state?.config
-      ? "When the user refers to this project or its short name, use the configured primary repository above; do not ask them which owner/repository it is. For a coding task, use workspace checkout with that full owner/repository to verify access and prepare or reuse its checkout. This does not reset existing changes."
-      : "This session has no primary repository. Use workspace repositories to discover enrolled repos, then attach the one the user names. Ask only if the repository name is unknown or ambiguous.",
-    "Shell and relative read_file, write_file and edit_file paths use the active repo's /workspace/repo. Each attachment has its own sandbox. Use workspace attach to activate another repo without replacing the primary or losing changes.",
+    restriction
+      ? "This automatic review can only list and check out the reviewed repository. GitHub reads outside it require GitHub to confirm the other repository is public. Shell and relative read_file use the reviewed repository's checkout. You can fetch earlier commits from origin. The papercuts tool can only log against the reviewed repository."
+      : state?.config
+        ? "When the user refers to this project or its short name, use the configured primary repository above; do not ask them which owner/repository it is. For a coding task, use workspace checkout with that full owner/repository to verify access and prepare or reuse its checkout. This does not reset existing changes."
+        : "This session has no primary repository. Use workspace repositories to discover enrolled repos, then attach the one the user names. Ask only if the repository name is unknown or ambiguous.",
+    ...(restriction
+      ? []
+      : [
+          "Shell and relative read_file, write_file and edit_file paths use the active repo's /workspace/repo. Each attachment has its own sandbox. Use workspace attach to activate another repo without replacing the primary or losing changes.",
+        ]),
     "An empty repository discovery/enrolment list does not establish that a known selected repo is inaccessible. Try the selected repo directly with workspace checkout and report the actual authorization or checkout error. Do not treat repository selection as an authorization grant.",
     "If GitHub access is denied, explain the concrete configuration step from the tool result. Never claim that no repository access is available merely because discovery returned an empty list.",
     `Visibility is GitHub's: public, private, internal, or unknown (treat unknown as private). ${PUBLIC_WRITE_RULE} Writes to a public repository that name a repository the App can reach that isn't public are refused.`,
-    isReadOnly(state)
+    restriction || isReadOnly(state)
       ? "This session is read-only. Read code and run commands; its GitHub writes are its one review, a github create_review COMMENT on the pull request and commit it was started for, and github resolve_review_thread on that pull request's threads Dolly started, including findings posted by earlier review rounds (each head is reviewed in a new session), once it has verified their fixes. Thread replies, write_file, edit_file, commits, pushes and opening or editing pull requests are refused, and git push from the shell is rejected."
       : "workspace push and open_pull_request use the branch above. With git in the shell you may push (or force-push) any branch except the repository's default branch, such as an existing PR's head branch; deleting branches and pushing tags are refused.",
   ].join("\n");
