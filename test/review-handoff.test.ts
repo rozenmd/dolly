@@ -25,6 +25,7 @@ import type { SlackProfile } from "../src/slack";
 import { ConversationWorkspace } from "../src/workspace";
 import { sessionObjectNameOf } from "./session-id";
 import type { Agent } from "../src/agent";
+import type { SelfQueryRequest } from "../src/self-query";
 
 type GitHubOperation = typeof GitHubRequest.Type.operation;
 
@@ -106,13 +107,17 @@ const openPull = () => ({
   },
 });
 
-type ToolInput = ReturnType<typeof openPull> | { command: string } | { operation: GitHubOperation };
+type ToolInput =
+  | ReturnType<typeof openPull>
+  | { command: string }
+  | { operation: GitHubOperation }
+  | SelfQueryRequest;
 
-const call = (name: string, input: ToolInput) =>
+const call = (name: string, input: ToolInput, id = name) =>
   sse({
     type: "function_call",
-    id: `fc_${name}`,
-    call_id: `call_${name}`,
+    id: `fc_${id}`,
+    call_id: `call_${id}`,
     name,
     arguments: JSON.stringify(input),
   });
@@ -588,11 +593,11 @@ async function model({
   return call("github", openPull());
 }
 
-async function root() {
+async function root(repo = repository) {
   const response = await SELF.fetch("https://worker/api/sessions", {
     method: "POST",
     headers,
-    body: JSON.stringify({ workspace: { repository } }),
+    body: JSON.stringify({ workspace: { repository: repo } }),
   });
 
   const { id } = await response.json<{ id: string }>();
@@ -1070,6 +1075,316 @@ it.each(["owner", "session"] as const)(
       await expect.poll(() => occurrences(owner, publicId, "read_only")).toBe(3);
   },
   60_000,
+);
+
+const historyRepositories = [
+  { repository: "example/public-notes", visibility: "public", title: "Copper canary" },
+  { repository, visibility: "private", title: "Silver puffin" },
+] as const;
+
+const historyDenied = {
+  ok: false,
+  error:
+    "Session history is only available to sessions started from the Dolly web app and to ordinary automation runs. It is unavailable to GitHub or Slack conversations, including automatic pull request reviews.",
+};
+
+const decodeToolResult = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)),
+);
+
+it.each(["owner", "session", "owner without a review thread"] as const)(
+  "automatic reviews have no session access when hosted in %s",
+  async (hosting) => {
+    const owner = env.AGENT.getByName("owner");
+    const missingThread = hosting === "owner without a review thread";
+    await owner.setSessionObjects(false, undefined, {
+      github: hosting === "session",
+      automation: hosting === "session",
+    });
+
+    const inputs: SelfQueryRequest[] = [];
+    const controls = ["Web history check", "Worker history check", "Automation history check"];
+    const results = new Map<string, string[]>();
+    const seeded = "Notes saved";
+    const finished = "History checked";
+    const published = "Review complete";
+    const control = (lastUser: string) => controls.find((key) => lastUser.includes(key));
+    const number = 67;
+    const fetch = vi.mocked(globalThis.fetch);
+    const original = fetch.getMockImplementation();
+
+    if (!original) throw new Error("The model fake is not installed");
+
+    let commit = "";
+    let reviewSession = Promise.withResolvers<string>();
+
+    fetch.mockImplementation(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+
+      if (url.hostname === "api.github.com" && url.pathname === "/app/installations")
+        return Response.json([{ id: 7, account: { login: "example" } }]);
+
+      if (url.hostname === "api.github.com" && url.pathname === "/installation/repositories")
+        return Response.json({
+          repositories: historyRepositories.map((fixture) => ({
+            full_name: fixture.repository,
+            private: fixture.visibility === "private",
+            visibility: fixture.visibility,
+          })),
+        });
+
+      if (url.hostname !== "api.openai.com" && url.hostname !== "chatgpt.com")
+        return original(input, init);
+
+      const { lastUser, toolOutputs } = await modelRequest(init);
+      const done = toolOutputs.length;
+
+      if (lastUser.includes("Publishing the review (required)")) {
+        const id = await reviewSession.promise;
+        const query = inputs[done];
+
+        if (query) return call("dolly", query, `history_${done}`);
+
+        const reviewStep = done - inputs.length;
+
+        if (reviewStep === 0) return call("dolly", { action: "read_session", session: id }, "self");
+
+        if (missingThread) {
+          results.set(commit, toolOutputs);
+
+          return answer(finished);
+        }
+
+        if (reviewStep === 1) return call("dolly", { action: "usage" }, "usage");
+
+        if (reviewStep === 2)
+          return call(
+            "github",
+            { operation: { action: "list_pull_request_files", repository, number } },
+            "files",
+          );
+
+        if (reviewStep === 3)
+          return call(
+            "github",
+            {
+              operation: {
+                action: "create_review",
+                repository,
+                number,
+                commit_id: commit,
+                event: "COMMENT",
+                body: published,
+                comments: [],
+              },
+            },
+            "post",
+          );
+
+        results.set(commit, toolOutputs);
+
+        return answer("Done.\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5");
+      }
+
+      const key = control(lastUser);
+
+      if (key !== undefined) {
+        const query = inputs[done];
+
+        if (query) return call("dolly", query, `history_${done}`);
+        results.set(key, toolOutputs);
+
+        return answer(finished);
+      }
+
+      if (lastUser.includes("stargazer log")) return answer(seeded);
+
+      return original(input, init);
+    });
+
+    const fixtures = [];
+
+    for (const fixture of historyRepositories) {
+      const { id } = await root(fixture.repository);
+      roots.push(id);
+
+      const rename = await SELF.fetch(`https://worker/api/sessions/${id}/title`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ title: fixture.title }),
+      });
+
+      expect(rename.status).toBe(200);
+
+      const text = `stargazer log: ${fixture.title}`;
+      await prompt(id, text);
+      await expect.poll(() => transcript(id), { timeout: 15_000 }).toContain(seeded);
+      fixtures.push({ ...fixture, id, text });
+      inputs.push(
+        { action: "list_sessions", repository: fixture.repository },
+        {
+          action: "search_sessions",
+          repository: fixture.repository,
+          session: id,
+          query: "stargazer",
+        },
+        { action: "read_session", session: id },
+      );
+    }
+
+    const { id: reader } = await root();
+    roots.push(reader);
+    await prompt(reader, "Web history check");
+    await expect.poll(() => transcript(reader), { timeout: 15_000 }).toContain(finished);
+
+    await owner.setSessionObjects(true, [reader], {
+      github: hosting === "session",
+      automation: hosting === "session",
+    });
+
+    const worker = await owner.spawnChild(reader, {
+      content: "Worker history check",
+      requestId: crypto.randomUUID(),
+    });
+
+    if (!worker || "error" in worker)
+      throw new Error(`Worker start failed: ${JSON.stringify(worker)}`);
+    roots.push(worker.id);
+    await expect.poll(() => transcript(worker.id), { timeout: 15_000 }).toContain(finished);
+
+    const created = await SELF.fetch("https://worker/api/automations", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "History check",
+        prompt: "Automation history check",
+        readOnly: true,
+        workspace: { repository },
+      }),
+    });
+
+    expect(created.status).toBe(201);
+
+    const automation = await created.json<{ id: string }>();
+
+    const started = await SELF.fetch(`https://worker/api/automations/${automation.id}/run`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ requestId: crypto.randomUUID() }),
+    });
+
+    expect(started.status).toBe(202);
+
+    const { sessionId } = await started.json<{ sessionId: string }>();
+    roots.push(sessionId);
+    await expect.poll(() => transcript(sessionId), { timeout: 15_000 }).toContain(finished);
+
+    for (const key of controls) {
+      const replies = results.get(key)?.map((output) => decodeToolResult(output)) ?? [];
+
+      expect(replies).toHaveLength(inputs.length);
+
+      for (const [index, fixture] of fixtures.entries()) {
+        const [list, search, read] = replies.slice(index * 3, index * 3 + 3);
+        const row = { title: fixture.title, repository: fixture.repository };
+
+        expect(list).toMatchObject({
+          ok: true,
+          sessions: expect.arrayContaining([expect.objectContaining({ ...row, id: fixture.id })]),
+        });
+        expect(search).toMatchObject({
+          ok: true,
+          hits: expect.arrayContaining([
+            expect.objectContaining({
+              ...row,
+              session: fixture.id,
+              visibility: fixture.visibility,
+              snippet: expect.stringContaining(fixture.title),
+            }),
+          ]),
+        });
+        expect(read).toMatchObject({
+          ok: true,
+          session: { id: fixture.id, ...row },
+          messages: expect.arrayContaining([
+            expect.objectContaining({ role: "user", text: fixture.text }),
+          ]),
+        });
+      }
+    }
+
+    const reviewed = new Set<string>();
+
+    const rounds = missingThread ? ["opened"] : ["opened", "synchronize"];
+
+    for (const [index, action] of rounds.entries()) {
+      commit = (index === 0 ? "a" : "b").repeat(40);
+      reviewSession = Promise.withResolvers<string>();
+      github.heads[String(number)] = commit;
+
+      expect(await pullRequestHook(action, number, commit)).toBe(202);
+      await expect
+        .poll(async () => (await reviewRuns()).length, { timeout: 15_000 })
+        .toBe(index + 1);
+
+      const id = (await reviewRuns())[0]?.sessionId;
+
+      if (!id) throw new Error("The review run has no session");
+      roots.push(id);
+
+      expect(reviewed.has(id)).toBe(false);
+      reviewed.add(id);
+
+      const home = await runInDurableObject(owner, (_, state) => state.storage.get(`home:${id}`));
+      expect(home).toBe(hosting === "session" ? sessionObjectNameOf(id) : undefined);
+
+      try {
+        if (missingThread) {
+          const key = `review:${repository}#${number}@${commit}`;
+
+          const target = await runInDurableObject(owner, async (agent) => {
+            return agent["harness"].commit(async (tx) => {
+              const threads = (await tx.doc(GitHubThreads)).threads;
+              const conversation = threads[key]?.id;
+
+              if (conversation === undefined || String(conversation) !== id)
+                throw new Error("Expected the owner's review thread");
+              delete threads[key];
+
+              return { ...(await tx.doc(ConversationWorkspace, conversation)).reviewTarget };
+            }, BACKGROUND_CONTEXT);
+          });
+
+          expect(target).toEqual({ repository, number, sha: commit });
+        }
+      } finally {
+        reviewSession.resolve(id);
+      }
+
+      await expect
+        .poll(() => results.get(commit)?.length, { timeout: 20_000 })
+        .toBe(inputs.length + (missingThread ? 1 : 4));
+      const replies = results.get(commit)?.map((output) => decodeToolResult(output)) ?? [];
+      const refused = replies.slice(0, inputs.length + 1);
+
+      expect
+        .soft(refused, action)
+        .toStrictEqual(Array.from({ length: inputs.length + 1 }, () => historyDenied));
+
+      if (missingThread) continue;
+
+      expect(replies.slice(inputs.length + 1)).toMatchObject([
+        { ok: true, providers: expect.any(Array) },
+        { ok: true, result: { data: { files: [{ filename: "src/parse.ts" }] } } },
+        { ok: true },
+      ]);
+      expect(github.reviews.map((review) => review.commit_id)).toEqual(
+        ["a".repeat(40), "b".repeat(40)].slice(0, index + 1),
+      );
+      expect(github.reviews[index]?.body).toContain(published);
+    }
+  },
+  90_000,
 );
 
 it("lets an automatic review resolve its own threads on its pull request, and nothing else", async () => {

@@ -807,7 +807,7 @@ it("answers a github session where it came from, with the flag its thread has (h
 
   expect(
     await owner().selfQueryFor({ caller: review, request: { action: "list_sessions" } }),
-  ).toMatchObject({ ok: true });
+  ).toMatchObject({ ok: false });
   expect(
     await owner().selfQueryFor({ caller: thread, request: { action: "list_sessions" } }),
   ).toMatchObject({ ok: false });
