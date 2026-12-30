@@ -75,7 +75,6 @@ import {
 } from "./repository-privacy";
 import type { PullRequestState, PullRequestSummary } from "./session-contracts";
 import type { PullReadiness } from "./attention";
-import { CHIEF_KEY, isChiefConversation, type ChiefRecord } from "./chief";
 import type { PullReviewContext } from "./review-prompt";
 import { guidance } from "./guidance";
 import { githubStore, type BorrowedGitHubState, type GitHubStore } from "./github-borrowed";
@@ -1290,22 +1289,10 @@ type PullRequestEdit = { title?: string; body?: string };
 export type ExecuteOptions = {
   ownThreadsOnly?: boolean;
   head?: string;
-
-  caller?: number;
-
-  parentOf?: ParentOf;
-
-  authority?: DraftAuthority;
   onPullOpened?: (nodeId: string | undefined) => void;
   canViewImages?: boolean;
   secrets?: readonly string[];
 };
-
-export type DraftAuthority = (
-  repository: string,
-  number: number,
-  caller: number,
-) => Promise<boolean | null | undefined>;
 
 type GitHubBody =
   | {
@@ -1368,8 +1355,6 @@ export function pullOwnerKey(repository: string, number: number) {
 export const PullOwner = Schema.Union([Schema.Number, Schema.String]);
 
 export type PullOwner = typeof PullOwner.Type;
-
-export type ParentOf = (session: PullOwner) => Promise<PullOwner | undefined>;
 
 const apiHeaders = (token: string, accept = "application/vnd.github+json") => {
   const headers = new Headers({
@@ -3077,60 +3062,6 @@ function makeGitHub(
     Schema.Struct({ status: Schema.Literal(404), object: Schema.Literal(true) }),
   );
 
-  const draftAuthorityRefusal = Effect.fn("GitHub.draftAuthority")(function* (
-    repository: string,
-    number: number,
-    caller: number | undefined,
-    parentOf: ParentOf | undefined,
-    authority: DraftAuthority | undefined,
-    change = "change whether it is a draft",
-  ) {
-    const stored = yield* attempt("github.pull_owner.read", () =>
-      storage.get<unknown>(pullOwnerKey(repository, number)),
-    );
-
-    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(stored));
-
-    const elsewhere = () =>
-      authority === undefined || caller === undefined
-        ? Effect.succeed(stored === undefined ? null : undefined)
-        : attempt("github.draft_authority", () => authority(repository, number, caller));
-
-    const notAuthorized = `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may ${change}; this session is none of those. Ask the session that opened it.`;
-
-    if (opener === undefined) {
-      const remote = yield* elsewhere();
-
-      if (remote === true) return undefined;
-
-      if (remote === false) return notAuthorized;
-
-      if (remote === undefined)
-        return `Dolly could not verify ${change === "close it" ? "close" : "draft"} authority for ${repository}#${number}. No change was made.`;
-
-      return `Dolly has no ownership record for ${repository}#${number}. No change was made. If needed, ${change === "close it" ? "close it" : "change its draft state"} on GitHub.`;
-    }
-
-    if (caller === undefined)
-      return `${repository}#${number} was opened by a Dolly session, and only that session, its parent session or the chief of staff may ${change}. This request didn't come from a session.`;
-
-    if (caller === opener) return undefined;
-
-    const chief = yield* attempt("github.chief.read", () => storage.get<ChiefRecord>(CHIEF_KEY));
-
-    if (isChiefConversation(chief, caller)) return undefined;
-
-    const parent = parentOf
-      ? yield* attempt("github.parent.read", () => parentOf(opener))
-      : undefined;
-
-    if (parent !== undefined && String(parent) === String(caller)) return undefined;
-
-    if (yield* elsewhere()) return undefined;
-
-    return notAuthorized;
-  });
-
   const trustedThreads = Effect.fn("GitHub.trustedThreads")(function* (
     repository: string,
     number: number,
@@ -3795,23 +3726,6 @@ function makeGitHub(
     }
 
     const connected = yield* read();
-
-    if (
-      op.action === "close_pull_request" ||
-      op.action === "mark_pull_request_ready" ||
-      op.action === "convert_pull_request_to_draft"
-    ) {
-      const refusal = yield* draftAuthorityRefusal(
-        op.repository,
-        op.number,
-        options.caller,
-        options.parentOf,
-        options.authority,
-        op.action === "close_pull_request" ? "close it" : undefined,
-      );
-
-      if (refusal) return { ok: false, code: "not_pull_owner", message: refusal };
-    }
 
     const closeComment =
       op.action === "close_pull_request" && op.comment !== undefined

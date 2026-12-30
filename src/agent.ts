@@ -1710,8 +1710,6 @@ const DEPTH_KEY = "session-home:depth";
 const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
   `spawn:${parentPublicId}:${spawnKey}`;
 
-const conversationIdOf = (id: string): PullOwner => (/^\d+$/.test(id) ? Number(id) : id);
-
 const PULL_OWNED_PREFIX = "session-pull-owned:";
 
 const childBranchKey = (publicId: string) => `child-branch:${publicId}`;
@@ -10229,40 +10227,6 @@ export class Agent extends DurableObject<Env> {
     return await this.rowOrigin(canonicalSessionId(publicId));
   }
 
-  async ownerPullAuthority(
-    publicId: string,
-    repository: string,
-    number: number,
-  ): Promise<boolean | null | undefined> {
-    this.ownerOnly();
-
-    const id = parsePublicId(publicId);
-
-    if (id === undefined) return false;
-
-    this.rows.count("ownerServices.pullAuthority");
-
-    const key = pullOwnerKey(repository, number);
-    const recorded = await this.ctx.storage.get<unknown>([key, homeKey(id), CHIEF_KEY]);
-
-    if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
-
-    if (!recorded.has(key)) return null;
-
-    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(recorded.get(key)));
-
-    if (opener === undefined) return undefined;
-
-    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
-    if (isChiefSession(recorded.get(CHIEF_KEY) as ChiefRecord | undefined, id)) return true;
-
-    if (!Schema.is(Schema.String)(opener)) return false;
-
-    if (canonicalSessionId(opener) === id) return true;
-
-    return (await this.ctx.storage.get<string>(remoteParentKey(opener))) === id;
-  }
-
   async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
     this.ownerOnly();
     this.rows.count("ownerServices.rowPull");
@@ -11101,7 +11065,7 @@ export class Agent extends DurableObject<Env> {
         "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. An explicitly reported symlink returns its path and target. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn, and symlink_indices, when present, gives zero-based indices in the current page of paths; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Use list_workflow_runs (repository, optional workflow file name or ID, branch, head_sha, event, page, per_page) to find GitHub Actions runs not attached to a pull request, such as a deploy after a merge. Pages default to 10 runs (max 25); next_page is null when there are no more. head_sha must be a full 40-character hex SHA. Pass its run ID to list_workflow_jobs, then a job ID to read_job_log. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere; " +
         jobLogOffset +
         ". A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Look at a pull request's images with list_pull_request_images (repository, number, page?): up to 4 pictures from the description, discussion comments, reviews and review threads, as images you can see, each with where it appeared, its alt text and its author's trusted flag; read_pull_request and list_pull_request_comments only count them. Never merges, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (read_pull_request and list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate comments or reviews. " +
-        "close_pull_request (repository, number, comment?) closes an open PR Dolly opened; only the opening session, its parent or the Dolly chief may use it, never a read-only or automatic review session. An optional comment (at most 32,768 characters) is posted before closing; if posting fails, closing is not attempted. Closed and merged PRs are refused without commenting. " +
+        "close_pull_request (repository, number, comment?) closes an open PR. Any writable session can close a PR or change its draft state where the GitHub App has access; read-only sessions, including automatic reviews, cannot. An optional comment (at most 32,768 characters) is posted before closing; if posting fails, closing is not attempted. Closed and merged PRs are refused without commenting. " +
         `Public repositories: PR titles and bodies, reviews, comments, write_file content and commit messages are public. ${PUBLIC_WRITE_RULE} A write to a public repository that names a repository the App can reach that isn't public fails with names_private_repository: rewrite it and try again.`,
       parameters: githubSchema,
       prepareArguments: (input) => {
@@ -14080,27 +14044,10 @@ export class Agent extends DurableObject<Env> {
     const reply = await this.githubExecute(input, {
       ...options,
       secrets,
-      caller: id,
-      parentOf: (session) => this.sessionParent(session),
 
       ...(this.role === "session" && {
         onPullOpened: (openedNodeId) => {
           nodeId = openedNodeId;
-        },
-        authority: async (repository, number, caller) => {
-          const own = this.adopted?.publicId;
-
-          if (own === undefined || caller !== id) return undefined;
-
-          try {
-            return await this.env.AGENT.getByName("owner").ownerPullAuthority(
-              own,
-              repository,
-              number,
-            );
-          } catch {
-            return undefined;
-          }
         },
       }),
     });
@@ -14163,22 +14110,6 @@ export class Agent extends DurableObject<Env> {
     }
 
     return reply;
-  }
-
-  private sessionParent(session: PullOwner): Promise<PullOwner | undefined> {
-    if (Schema.is(Schema.String)(session))
-      return this.ctx.storage
-        .get<string>(remoteParentKey(session))
-        .then((parent) => (parent === undefined ? undefined : conversationIdOf(parent)));
-
-    return this.harness
-      .commit(
-        async (tx) =>
-          // SAFETY: session ids are conversation ids (the tool is handed one by its own session).
-          (await tx.conversation(session as ConversationId))?.owner?.conversationId,
-        BACKGROUND_CONTEXT,
-      )
-      .then((parent) => (parent === undefined ? undefined : Number(parent)));
   }
 
   githubConfigureWebhook(input: typeof WebhookSetup.Type) {

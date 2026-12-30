@@ -13,7 +13,6 @@ const CALLER_FIRST_ARGUMENT = {
   ownerMcpRefresh: "the session whose MCP grant is being refreshed",
   ownerRowOrigin: "the session whose sidebar row origin is being read",
   ownerRowPull: "the session whose pull request claim is being checked",
-  ownerPullAuthority: "the session asking whether it may change a child's draft state",
   ownerSlackReply: "the session posting in a Slack thread, granted only for the chief of staff",
   ownerSlackWorking: "the session setting a Slack reaction, granted only for the chief of staff",
   ownerSlackPrepare: "the session naming a Slack sender and its images",
