@@ -6,7 +6,7 @@ import {
   runInDurableObject,
 } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import { AgentDoc, configure, type ConversationId } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { claudeProvider } from "../src/anthropic";
 import { AutomationDoc } from "../src/automations";
@@ -405,7 +405,7 @@ it("runs an HTTP child pinned to the old Opus id on 5.6", async () => {
 });
 
 it.each(["owner-local", "remote"])(
-  "replays a %s child request recorded on Opus 5.5 without loosening the content guard",
+  "replays a child request recorded on Opus 5.5 without loosening the content guard (%s)",
   async (placement) => {
     const parent = await create(luna);
     const remote = placement === "remote";
@@ -433,12 +433,17 @@ it.each(["owner-local", "remote"])(
         if (!record) throw new Error("Missing replay fixture child record");
         expect(record.model).toBe(opus);
         record.model = oldOpus;
+
+        if (!record.remote)
+          await configure(tx, record.id, { model: { provider: "anthropic", modelId: oldOpus } });
       }, BACKGROUND_CONTEXT);
     });
 
+    if (remote) await seedSession(child.id, { homed: true, agentModel: oldOpus });
+
     for (const model of [opus, oldOpus]) {
       const replay = await checked<Session>(await api(path, "POST", { ...request, model }), 202);
-      expect(replay.id).toBe(child.id);
+      expect.soft(replay).toMatchObject({ id: child.id, model: opus });
     }
 
     const conflict = await checked(
@@ -447,10 +452,15 @@ it.each(["owner-local", "remote"])(
     );
 
     expect(conflict).toEqual({ error: "requestId already used with different content or model" });
-    expect(await checked(await api(path), 200)).toMatchObject({
+    expect.soft(await checked(await api(path), 200)).toMatchObject({
       total: 1,
-      children: [{ id: child.id }],
+      children: [{ id: child.id, model: opus }],
     });
+
+    const inspected = await checked<{ text: string }>(await api(`${path}/${child.id}`), 200);
+
+    expect(inspected.text).toContain(opus);
+    expect(inspected.text).not.toContain(oldOpus);
   },
 );
 
@@ -634,3 +644,137 @@ it.each([
     }
   },
 );
+
+it("lists a saved 5.5 session as Opus 5.6 before any turn rewrites its model", async () => {
+  const { id } = await create("claude-sonnet-5-5");
+  await seedSession(id, { agentModel: oldOpus, history: true });
+
+  const rows = await checked<Session[]>(await api("/sessions"), 200);
+
+  expect.soft(rows.find((row) => row.id === id)).toMatchObject({ model: opus });
+  expect((await transcript(id)).entries.flatMap((entry) => entry.model ?? [])).toContainEqual(
+    expect.objectContaining({
+      model: oldOpus,
+      content: [{ type: "text", text: "Historic Opus answer" }],
+    }),
+  );
+});
+
+it("serves Opus 5.6 when an existing materialised list row still contains 5.5", async () => {
+  const { id } = await create(opus);
+
+  const setting = await runInDurableObject(owner(), async (agent) => {
+    const previous = agent["env"].DOLLY_TEST;
+    agent["env"].DOLLY_TEST = "0";
+
+    return previous;
+  });
+
+  try {
+    const first = await checked<Session[]>(await api("/sessions"), 200);
+    expect(first.find((row) => row.id === id)?.model).toBe(opus);
+
+    await runInDurableObject(owner(), (_, state) => {
+      const sql = state.storage.sql;
+      sql.exec(
+        "UPDATE session_list SET row = json_set(row, '$.model', ?) WHERE public_id = ?",
+        oldOpus,
+        id,
+      );
+      expect(
+        sql
+          .exec(
+            "SELECT json_extract(row, '$.model') AS model FROM session_list WHERE public_id = ?",
+            id,
+          )
+          .one(),
+      ).toEqual({ model: oldOpus });
+    });
+
+    const log = vi.spyOn(console, "info").mockImplementation(() => {});
+    const rows = await checked<Session[]>(await api("/sessions"), 200);
+
+    expect(log.mock.calls).toContainEqual([
+      "session_list_serve",
+      expect.objectContaining({ path: "stored" }),
+    ]);
+    expect(rows.find((row) => row.id === id)?.model).toBe(opus);
+  } finally {
+    await runInDurableObject(owner(), async (agent) => {
+      agent["env"].DOLLY_TEST = setting;
+    });
+  }
+});
+
+it("reports Opus 5.6 for a saved 5.5 session in the dolly list_sessions tool", async () => {
+  const { id } = await create("claude-sonnet-5-5");
+  const caller = await create(luna);
+  await seedSession(id, { agentModel: oldOpus });
+
+  let result: { sessions?: Session[] } | undefined;
+  provider(async (url, model, body) => {
+    if (!body.includes("List current session models")) return defaultReply(url, model);
+
+    const { input } = await new Response(body).json<{
+      input: { type: string; call_id?: string; output?: string }[];
+    }>();
+
+    const output = input.find(
+      (entry) => entry.type === "function_call_output" && entry.call_id === "call_model_list",
+    )?.output;
+
+    if (output !== undefined) {
+      result = await new Response(output).json<{ sessions?: Session[] }>();
+
+      return chatgptReply();
+    }
+
+    return chatgptReply({
+      type: "function_call",
+      id: "fc_model_list",
+      call_id: "call_model_list",
+      name: "dolly",
+      arguments: JSON.stringify({ action: "list_sessions", kind: "all" }),
+    });
+  });
+
+  await send(caller.id, "List current session models");
+  await expect.poll(() => result?.sessions?.find((row) => row.id === id)?.model).toBe(opus);
+});
+
+it("accepts the prompt and uses Opus 5.6 when the lazy model rewrite cannot commit", async () => {
+  const { id } = await create("claude-sonnet-5-5");
+  await seedSession(id, { agentModel: oldOpus });
+
+  await runInDurableObject(owner(), (_, state) => {
+    state.storage.sql.exec(`CREATE TRIGGER test_reject_alias_rewrite
+      BEFORE INSERT ON document_revisions
+      WHEN instr(NEW.content, 'claude-opus-5-6') > 0
+        AND NEW.document_id IN (SELECT id FROM documents WHERE json_extract(record, '$.kind') = 'pi.agent')
+      BEGIN SELECT RAISE(ABORT, 'test rejected Opus alias rewrite'); END`);
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  try {
+    await send(id, "Continue despite the Opus storage fault");
+    await sentTo("Continue despite the Opus storage fault", opus);
+    await expect
+      .poll(async () => JSON.stringify(await transcript(id)))
+      .toContain("Claude finished");
+    await runInDurableObject(owner(), async (agent, state) => {
+      const conversation = await state.storage.get<ConversationId>(`session:${id}`);
+
+      if (!conversation) throw new Error("Missing failed rewrite fixture conversation");
+
+      const doc = await agent["harness"].snapshot(AgentDoc, conversation, BACKGROUND_CONTEXT);
+      expect(doc?.model?.modelId).toBe(oldOpus);
+    });
+    expect(
+      warn.mock.calls.some((args) => JSON.stringify(args).includes("model_alias_rewrite_failed")),
+    ).toBe(true);
+  } finally {
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.sql.exec("DROP TRIGGER test_reject_alias_rewrite"),
+    );
+  }
+});
