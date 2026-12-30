@@ -13,6 +13,7 @@ import {
   type InstructionFile,
   type Revision,
 } from "../src/instructions";
+import { retryStorageRead } from "../src/storage-read-retry";
 import { headers, signIn } from "./session";
 
 const global = GLOBAL_SCOPE_KEY;
@@ -334,19 +335,29 @@ it("loads concurrent misses independently, caches absence until the hard TTL, an
         throw new Error("R2 unavailable");
       },
       async () => {
-        expect(await read()).toEqual({
-          kind: "unavailable",
-          reason: "storage_transient_exhausted",
-          storageRead: {
-            attempts: Array.from({ length: 3 }, () => ({
-              name: "Error",
-              message: "R2 unavailable",
-            })),
-            attemptCount: 3,
-            elapsedMs: expect.any(Number),
-          },
-        });
-        expect(reads).toHaveBeenCalledTimes(3);
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+
+        try {
+          const result = read();
+          await vi.advanceTimersByTimeAsync(1_200);
+          expect(await result).toEqual({
+            kind: "unavailable",
+            reason: "storage_transient_exhausted",
+            storageRead: {
+              attempts: Array.from({ length: 3 }, () => ({
+                name: "Error",
+                message: "R2 unavailable",
+              })),
+              attemptCount: 3,
+              elapsedMs: expect.any(Number),
+            },
+          });
+          expect(reads).toHaveBeenCalledTimes(3);
+        } finally {
+          random.mockRestore();
+          vi.useRealTimers();
+        }
       },
     );
     expect(await read()).toEqual(present);
@@ -355,11 +366,13 @@ it("loads concurrent misses independently, caches absence until the hard TTL, an
   }
 });
 
-async function withReadClock(run: () => Promise<void>, randomValue = 0.5) {
+async function withReadClock(run: () => Promise<void>, randomValues: readonly number[] = []) {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const start = Date.now();
   const clock = vi.spyOn(performance, "now").mockImplementation(() => Date.now() - start);
-  const random = vi.spyOn(Math, "random").mockReturnValue(randomValue);
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+
+  for (const value of randomValues) random.mockReturnValueOnce(value);
 
   try {
     await run();
@@ -376,9 +389,9 @@ const unavailableRead = (message = "Service unavailable") =>
 const transientAttempt = { name: "Error", message: "Service unavailable", status: 503 };
 
 it.each([
-  [0, 300, 900],
-  [1, 500, 1_500],
-])("spaces both retries at random input %s", async (random, second, third) => {
+  { name: "low jitter", random: [0, 0], second: 300, third: 900 },
+  { name: "high jitter capped by the budget", random: [1, 1], second: 500, third: 1_250 },
+])("spaces both retries with $name", async ({ random, second, third }) => {
   const bucket = env.INSTRUCTIONS;
   const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
   const starts: number[] = [];
@@ -401,6 +414,25 @@ it.each([
       },
     });
   }, random);
+});
+
+it("uses the full upper-end waits when half the remaining budget is large enough", async () => {
+  const starts: number[] = [];
+
+  await withReadClock(async () => {
+    const result = retryStorageRead(
+      async () => {
+        if (starts.push(performance.now()) < 3) throw unavailableRead();
+
+        return "fixture head";
+      },
+      { signal: new AbortController().signal, deadline: 3_000 },
+    );
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(starts).toEqual([0, 500, 1_500]);
+    expect(await result).toBe("fixture head");
+  }, [1, 1]);
 });
 
 it("shortens both waits after a slow failed read without giving up either retry", async () => {
