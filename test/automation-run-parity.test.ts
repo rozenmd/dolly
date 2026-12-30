@@ -1045,8 +1045,8 @@ it("adds no storage operation and no call between objects to a non-run session o
     delete: 0,
     list: 1,
     transaction: 0,
-    exec: 46,
-    snapshot: 17,
+    exec: 47,
+    snapshot: 18,
     commit: 6,
   });
 

@@ -1092,10 +1092,11 @@ const decodeToolResult = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)),
 );
 
-it.each(["owner", "session"] as const)(
+it.each(["owner", "session", "owner without a review thread"] as const)(
   "automatic reviews have no session access when hosted in %s",
   async (hosting) => {
     const owner = env.AGENT.getByName("owner");
+    const missingThread = hosting === "owner without a review thread";
     await owner.setSessionObjects(false, undefined, {
       github: hosting === "session",
       automation: hosting === "session",
@@ -1139,18 +1140,20 @@ it.each(["owner", "session"] as const)(
       const done = toolOutputs.length;
 
       if (lastUser.includes("Publishing the review (required)")) {
+        const id = await reviewSession.promise;
         const query = inputs[done];
 
         if (query) return call("dolly", query, `history_${done}`);
 
         const reviewStep = done - inputs.length;
 
-        if (reviewStep === 0)
-          return call(
-            "dolly",
-            { action: "read_session", session: await reviewSession.promise },
-            "self",
-          );
+        if (reviewStep === 0) return call("dolly", { action: "read_session", session: id }, "self");
+
+        if (missingThread) {
+          results.set(commit, toolOutputs);
+
+          return answer(finished);
+        }
 
         if (reviewStep === 1) return call("dolly", { action: "usage" }, "usage");
 
@@ -1312,7 +1315,9 @@ it.each(["owner", "session"] as const)(
 
     const reviewed = new Set<string>();
 
-    for (const [index, action] of ["opened", "synchronize"].entries()) {
+    const rounds = missingThread ? ["opened"] : ["opened", "synchronize"];
+
+    for (const [index, action] of rounds.entries()) {
       commit = (index === 0 ? "a" : "b").repeat(40);
       reviewSession = Promise.withResolvers<string>();
       github.heads[String(number)] = commit;
@@ -1325,24 +1330,49 @@ it.each(["owner", "session"] as const)(
       const id = (await reviewRuns())[0]?.sessionId;
 
       if (!id) throw new Error("The review run has no session");
-      reviewSession.resolve(id);
       roots.push(id);
 
       expect(reviewed.has(id)).toBe(false);
       reviewed.add(id);
 
       const home = await runInDurableObject(owner, (_, state) => state.storage.get(`home:${id}`));
-      expect(home).toBe(hosting === "owner" ? undefined : sessionObjectNameOf(id));
+      expect(home).toBe(hosting === "session" ? sessionObjectNameOf(id) : undefined);
+
+      try {
+        if (missingThread) {
+          const key = `review:${repository}#${number}@${commit}`;
+
+          const target = await runInDurableObject(owner, async (agent) => {
+            return agent["harness"].commit(async (tx) => {
+              const threads = (await tx.doc(GitHubThreads)).threads;
+              const conversation = threads[key]?.id;
+
+              if (conversation === undefined || String(conversation) !== id)
+                throw new Error("Expected the owner's review thread");
+              delete threads[key];
+
+              return { ...(await tx.doc(ConversationWorkspace, conversation)).reviewTarget };
+            }, BACKGROUND_CONTEXT);
+          });
+
+          expect(target).toEqual({ repository, number, sha: commit });
+        }
+      } finally {
+        reviewSession.resolve(id);
+      }
 
       await expect
         .poll(() => results.get(commit)?.length, { timeout: 20_000 })
-        .toBe(inputs.length + 4);
+        .toBe(inputs.length + (missingThread ? 1 : 4));
       const replies = results.get(commit)?.map((output) => decodeToolResult(output)) ?? [];
       const refused = replies.slice(0, inputs.length + 1);
 
       expect
         .soft(refused, action)
         .toStrictEqual(Array.from({ length: inputs.length + 1 }, () => historyDenied));
+
+      if (missingThread) continue;
+
       expect(replies.slice(inputs.length + 1)).toMatchObject([
         { ok: true, providers: expect.any(Array) },
         { ok: true, result: { data: { files: [{ filename: "src/parse.ts" }] } } },
