@@ -11674,27 +11674,6 @@ export class Agent extends DurableObject<Env> {
       return threads;
     };
 
-    const promptOrigin = async (input: PromptInput, context: Context) => {
-      const id = input.conversationId;
-
-      if (this.adopted?.conversation === id && this.adopted.kind !== undefined)
-        return this.adopted.kind === "github" ? this.sessionOriginAtRoot(id) : undefined;
-
-      if (this.role === "session") return this.sessionOrigin(id);
-      const threads = await promptThreads(input, context);
-
-      const hosted = Object.entries(threads[0]?.threads ?? {}).flatMap(([key, thread]) =>
-        key.startsWith("review:") && thread.id !== undefined ? [thread.id] : [],
-      );
-
-      if (!hosted.length) return undefined;
-      const root = hosted.includes(id) ? id : await this.sessionRoot(id);
-
-      return root !== undefined && hosted.includes(root)
-        ? this.sessionOriginAtRoot(root, threads)
-        : undefined;
-    };
-
     const promptReviewRestrictions = new WeakMap<
       PromptInput,
       Promise<ExecuteOptions["reviewRestriction"]>
@@ -11709,7 +11688,7 @@ export class Agent extends DurableObject<Env> {
 
       if (!restriction) {
         restriction = this.reviewRepositoryRestriction(input.conversationId, state, () =>
-          promptOrigin(input, context),
+          promptThreads(input, context),
         );
         promptReviewRestrictions.set(input, restriction);
       }
@@ -15787,13 +15766,18 @@ export class Agent extends DurableObject<Env> {
   private async reviewRepositoryRestriction(
     id: ConversationId,
     state: WorkspaceState | null | undefined,
-    readOrigin = () =>
-      this.adopted?.conversation === id ? this.sessionOriginAtRoot(id) : this.sessionOrigin(id),
+    readThreads?: () => ReturnType<Agent["sessionExternalThreads"]>,
   ): Promise<ExecuteOptions["reviewRestriction"]> {
     const target = state?.reviewTarget;
 
     if (!target) {
-      const origin = await readOrigin();
+      if (
+        this.adopted?.conversation === id &&
+        this.adopted.kind !== undefined &&
+        this.adopted.kind !== "github"
+      )
+        return undefined;
+      const origin = await this.sessionOriginAtRoot(id, readThreads);
 
       return origin?.kind === "github" && origin.review ? { repository: null } : undefined;
     }
@@ -23630,7 +23614,7 @@ export class Agent extends DurableObject<Env> {
 
   private async sessionOriginAtRoot(
     root: ConversationId,
-    external?: Awaited<ReturnType<Agent["sessionExternalThreads"]>>,
+    readThreads = () => this.sessionExternalThreads(),
   ): Promise<SessionOrigin> {
     if (root === this.adopted?.conversation && this.adopted.kind === "github") {
       if (this.adopted.thread !== undefined)
@@ -23644,7 +23628,7 @@ export class Agent extends DurableObject<Env> {
       return { kind: "github", review: readOnly };
     }
 
-    const [github, slack] = external ?? (await this.sessionExternalThreads());
+    const [github, slack] = await readThreads();
 
     const thread = Object.entries(slack?.threads ?? {}).find(([, value]) => value.id === root);
 
