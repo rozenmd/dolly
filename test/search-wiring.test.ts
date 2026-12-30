@@ -217,11 +217,11 @@ const hitsOf = (answer: Answer) => answer.hits ?? [];
 const MEASURED_NOTHING_HOMED: Counts = {
   get: 20,
   list: 2,
-  statements: 65,
+  statements: 66,
   shardKey: 0,
   query: 0,
   parts: 0,
-  snapshot: 13,
+  snapshot: 14,
   commit: 6,
 };
 

@@ -109,6 +109,10 @@ const counters = [
   "rowsBuilt",
   "summaryCacheHits",
   "summaryCacheMisses",
+  "summaryCacheMissesAbsent",
+  "summaryCacheMissesTranscriptChanged",
+  "summaryCacheMissesSecretsOnly",
+  "summaryTitlesRebuilt",
   "summaryEntriesRead",
   "storedRowsSelected",
 ] as const;
@@ -204,6 +208,12 @@ function expectListFields(row: Diagnostic, event: string, bounds: ClockBounds, i
     nonnegative(row[key]);
     expect(Number.isInteger(row[key])).toBe(true);
   }
+
+  expect(row.summaryCacheMisses).toBe(
+    nonnegative(row.summaryCacheMissesAbsent) +
+      nonnegative(row.summaryCacheMissesTranscriptChanged) +
+      nonnegative(row.summaryCacheMissesSecretsOnly),
+  );
 
   instance(row, bounds, ids);
 }
@@ -380,6 +390,8 @@ it("keeps list responses stable across cold, stored, stale and restarted instanc
     const warm = staleRows[i];
     expect(first.sessionsEnumerated).toBeGreaterThanOrEqual(fixtures.length);
     expect(first.summaryCacheMisses).toBeGreaterThan(0);
+    expect(first.summaryCacheMissesAbsent).toBe(first.summaryCacheMisses);
+    expect(first.summaryTitlesRebuilt).toBe(0);
     expect(warm?.summaryCacheHits).toBeGreaterThan(0);
     expect(warm?.summaryCacheMisses).toBeLessThanOrEqual(nonnegative(first.summaryCacheMisses));
     expect(warm?.summaryEntriesRead).toBeLessThan(nonnegative(first.summaryEntriesRead));

@@ -48,6 +48,7 @@ import {
   type RunBeginConfig,
 } from "../src/agent";
 import { READ_ONLY_TOOLS } from "../src/workspace";
+import { HOUR_KEY_PREFIX } from "../src/rows-meter";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -5467,67 +5468,138 @@ it("reconciles an explicitly gone run home on its owner alarm but not a transien
   });
 });
 
-it.for(["manual", "webhook"] as const)(
-  "bounds the durable wake cost at admission and settlement for %s",
-  async (origin) => {
-    model(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 650));
+async function expectWakeCost(origin: "manual" | "webhook", rollover = false) {
+  model(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 650));
 
-      return answer("Wake cost");
-    });
-    await switchOn();
+    return answer("Wake cost");
+  });
+  await switchOn();
 
-    const automation = await create({
-      name: "Wake cost",
-      prompt: "Do the thing",
-      ...(origin === "webhook" && { webhook: true }),
-    });
+  const automation = await create({
+    name: "Wake cost",
+    prompt: "Do the thing",
+    ...(origin === "webhook" && { webhook: true }),
+  });
 
-    const count = await runInDurableObject(owner(), (agent, state) => {
-      const harness = agent["harness"];
-      const actual = harness.commit.bind(harness);
-      const snapshot = vi.spyOn(harness, "snapshot");
-      const get = vi.spyOn(state.storage, "get");
-      const put = vi.spyOn(state.storage, "put");
-      const sql = vi.spyOn(Object.getPrototypeOf(state.storage.sql), "exec");
-      let commits = 0;
-      let settled = false;
+  const isKeyBatch = Schema.is(Schema.Array(Schema.String));
+  const isEntries = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
 
-      harness.commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
-        commits++;
-        const result = await actual(work, context);
+  const keysOf = ([input]: readonly unknown[]) => {
+    if (Schema.is(Schema.String)(input)) return [input];
 
-        if (String(work).includes("settleRunBySession")) settled = true;
+    return isKeyBatch(input) ? input : isEntries(input) ? Object.keys(input) : [];
+  };
 
-        return result;
-      };
+  const isMeterOnly = (call: readonly unknown[]) => {
+    const keys = keysOf(call);
 
-      return () => ({
-        get: get.mock.calls.length,
-        put: put.mock.calls.length,
+    return keys.length > 0 && keys.every((key) => key.startsWith(HOUR_KEY_PREFIX));
+  };
+
+  const { count, meter, closed, drained } = await runInDurableObject(owner(), (agent, state) => {
+    const harness = agent["harness"];
+    const rows = agent["rows"];
+    const actual = harness.commit.bind(harness);
+    const snapshot = vi.spyOn(harness, "snapshot");
+    const get = vi.spyOn(state.storage, "get");
+    const put = vi.spyOn(state.storage, "put");
+    const sql = vi.spyOn(Object.getPrototypeOf(state.storage.sql), "exec");
+    let commits = 0;
+    let settled = false;
+    let done = false;
+    let shift: { key: string; get: number; put: number } | undefined;
+
+    harness.commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
+      commits++;
+      const isSettlement = String(work).includes("settleRunBySession");
+
+      if (rollover && isSettlement) {
+        rows.withoutFlush(() => rows.count("wakeCostRollover"));
+        const hourMs = 60 * 60_000;
+        const closedHour = Math.floor(rows.snapshot().windowStart / hourMs) * hourMs - 2 * hourMs;
+        shift = {
+          key: `${HOUR_KEY_PREFIX}${new Date(closedHour).toISOString()}`,
+          get: get.mock.calls.length,
+          put: put.mock.calls.length,
+        };
+        rows["windowStart"] = closedHour;
+      }
+
+      const result = await actual(work, context);
+
+      if (isSettlement) {
+        settled = true;
+        state.waitUntil(
+          rows["writing"].then(() => {
+            done = true;
+          }),
+        );
+      }
+
+      return result;
+    };
+
+    return {
+      count: () => ({
+        get: get.mock.calls.filter((call) => !isMeterOnly(call)).length,
+        put: put.mock.calls.filter((call) => !isMeterOnly(call)).length,
         snapshot: snapshot.mock.calls.length,
         commit: commits,
-        rows: sql.mock.results.reduce((rows, result) => rows + (result.value?.rowsWritten ?? 0), 0),
+        rows: sql.mock.results.reduce((sum, result) => sum + (result.value?.rowsWritten ?? 0), 0),
         settled,
-      });
-    });
+      }),
+      drained: () => done,
+      meter: () => ({
+        get: get.mock.calls.filter(isMeterOnly).length,
+        put: put.mock.calls.filter(isMeterOnly).length,
+      }),
+      closed: () => {
+        if (shift === undefined) throw new Error("missing simulated meter rollover");
 
-    const result =
-      origin === "manual"
-        ? await runByHand(automation.id)
-        : await deliver(
-            automation.id,
-            secretOf(automation.webhookPath),
-            "Original body",
-            "wake-cost",
-          );
+        const { key, get: getOffset, put: putOffset } = shift;
+        const matches = (call: readonly unknown[]) => keysOf(call).includes(key);
 
-    expect(result.status).toBe(202);
-    expect(count()).toEqual({ get: 13, put: 0, snapshot: 3, commit: 2, rows: 227, settled: false });
-    await expect.poll(() => count().settled, { timeout: 3_000 }).toBe(true);
-    expect(count()).toEqual({ get: 19, put: 4, snapshot: 6, commit: 3, rows: 324, settled: true });
-  },
+        return {
+          get: get.mock.calls.slice(getOffset).filter(matches).length,
+          put: put.mock.calls.slice(putOffset).filter(matches).length,
+        };
+      },
+    };
+  });
+
+  const result =
+    origin === "manual"
+      ? await runByHand(automation.id)
+      : await deliver(
+          automation.id,
+          secretOf(automation.webhookPath),
+          "Original body",
+          "wake-cost",
+        );
+
+  expect(result.status).toBe(202);
+  expect(count()).toEqual({ get: 13, put: 0, snapshot: 3, commit: 2, rows: 227, settled: false });
+  await expect.poll(() => count().settled, { timeout: 3_000 }).toBe(true);
+  await expect.poll(drained, { timeout: 3_000 }).toBe(true);
+  expect(count()).toEqual({ get: 19, put: 4, snapshot: 6, commit: 3, rows: 324, settled: true });
+
+  if (rollover) expect(closed()).toEqual({ get: 1, put: 1 });
+  else {
+    const calls = meter();
+
+    expect(calls.get).toBeLessThanOrEqual(1);
+    expect(calls.put).toBeLessThanOrEqual(1);
+  }
+}
+
+it.for(["manual", "webhook"] as const)(
+  "bounds the durable wake cost at admission and settlement for %s",
+  (origin) => expectWakeCost(origin),
 );
+
+it("keeps the durable wake cost during a meter hour rollover", () =>
+  expectWakeCost("manual", true));
 
 it("coalesces overlapping webhook wakes through interleaved admission and settlement", async () => {
   model((_, request) => hang(request));

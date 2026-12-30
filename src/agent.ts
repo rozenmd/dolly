@@ -872,11 +872,7 @@ const InstructionOrigin = Schema.Union([
 const RefusedAutomations = Schema.Struct({ refused: Schema.String });
 
 function originMayReadSessions(origin: SessionOrigin | undefined) {
-  return (
-    origin?.kind === "web" ||
-    origin?.kind === "automation" ||
-    (origin?.kind === "github" && origin.review === true)
-  );
+  return origin?.kind === "web" || origin?.kind === "automation";
 }
 
 function originMayUseTracker(origin: SessionOrigin | undefined) {
@@ -2312,6 +2308,10 @@ const listDiagnostics = (
     rowsBuilt: 0,
     summaryCacheHits: 0,
     summaryCacheMisses: 0,
+    summaryCacheMissesAbsent: 0,
+    summaryCacheMissesTranscriptChanged: 0,
+    summaryCacheMissesSecretsOnly: 0,
+    summaryTitlesRebuilt: 0,
     summaryEntriesRead: 0,
     storedRowsSelected: 0,
   },
@@ -23511,6 +23511,10 @@ export class Agent extends DurableObject<Env> {
     );
 
     if (githubThread) return { kind: "github", review: githubThread[0].startsWith("review:") };
+
+    const workspace = await this.harness.snapshot(ConversationWorkspace, root, BACKGROUND_CONTEXT);
+
+    if (workspace?.reviewTarget !== undefined) return { kind: "github", review: true };
 
     return { kind: "web" };
   }

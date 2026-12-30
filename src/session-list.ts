@@ -135,6 +135,7 @@ type TranscriptSummary = {
   tip: EntryId;
   redaction: string;
   title: string;
+  titleEntryId?: EntryId | null;
   updatedAt: number;
   pullRequest?: PullRequestRef;
 };
@@ -177,6 +178,45 @@ async function getMany<T>(storage: DurableObjectStorage, keys: readonly string[]
   return found;
 }
 
+function titleFromEntry(entry: EntryRecord, secrets: readonly string[]) {
+  const prompt = entry.model?.find((message) => message.role === "user");
+
+  if (!prompt) return "";
+
+  const text = Schema.is(Schema.String)(prompt.content)
+    ? prompt.content
+    : prompt.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+
+  return redact(text.trim().split("\n")[0] ?? "", secrets).slice(0, 80);
+}
+
+async function rebuildTitle(
+  conversation: Conversation,
+  tip: EntryId,
+  locator: TranscriptSummary["titleEntryId"],
+  secrets: readonly string[],
+  work?: SessionListWork,
+) {
+  if (locator === null) return "";
+
+  if (locator === undefined || !Number.isSafeInteger(locator) || locator <= 0 || locator > tip)
+    return undefined;
+
+  const { items } = await conversation.entries(
+    { minEntryId: locator, maxEntryId: locator },
+    1,
+    undefined,
+    BACKGROUND_CONTEXT,
+  );
+
+  if (work) work.summaryEntriesRead += items.length;
+  const [entry] = items;
+
+  if (entry?.conversationId !== conversation.id || entry.id !== locator) return undefined;
+
+  return titleFromEntry(entry, secrets) || undefined;
+}
+
 async function summarizeTranscript(
   conversation: Conversation,
   storage: DurableObjectStorage,
@@ -199,9 +239,29 @@ async function summarizeTranscript(
     return saved;
   }
 
-  if (work) work.summaryCacheMisses++;
+  if (work) {
+    work.summaryCacheMisses++;
+
+    if (!saved) work.summaryCacheMissesAbsent++;
+    else if (saved.tip !== tip) work.summaryCacheMissesTranscriptChanged++;
+    else work.summaryCacheMissesSecretsOnly++;
+  }
+
+  if (saved?.tip === tip) {
+    const title = await rebuildTitle(conversation, tip, saved.titleEntryId, secrets, work);
+
+    if (title !== undefined) {
+      const summary = { ...saved, redaction, title };
+      await storage.put(key, summary);
+
+      if (work) work.summaryTitlesRebuilt++;
+
+      return summary;
+    }
+  }
 
   let title = saved?.redaction === redaction ? saved.title : "";
+  let titleEntryId = title ? (saved?.titleEntryId ?? undefined) : undefined;
   let history: Cursor | undefined;
 
   while (!title) {
@@ -215,17 +275,12 @@ async function summarizeTranscript(
     if (work) work.summaryEntriesRead += entries.items.length;
 
     for (const entry of entries.items) {
-      const prompt = entry.model?.find((message) => message.role === "user");
+      title = titleFromEntry(entry, secrets);
 
-      if (!prompt) continue;
-
-      const text = Schema.is(Schema.String)(prompt.content)
-        ? prompt.content
-        : prompt.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
-
-      title = redact(text.trim().split("\n")[0] ?? "", secrets).slice(0, 80);
-
-      if (title) break;
+      if (title) {
+        titleEntryId = entry.id;
+        break;
+      }
     }
 
     history = entries.next;
@@ -276,7 +331,17 @@ async function summarizeTranscript(
     cursor = page.next;
   } while ((!updatedAt || checkingPull) && cursor && scanned < PULL_SCAN_LIMIT);
 
-  const summary = { tip, redaction, title, updatedAt, pullRequest: pullRequest ?? fallbackPull };
+  const locator = title ? titleEntryId : null;
+
+  const summary = {
+    tip,
+    redaction,
+    title,
+    ...(locator !== undefined && { titleEntryId: locator }),
+    updatedAt,
+    pullRequest: pullRequest ?? fallbackPull,
+  };
+
   await storage.put(key, summary);
 
   return summary;
@@ -355,6 +420,10 @@ export type SessionListWork = {
   rowsBuilt: number;
   summaryCacheHits: number;
   summaryCacheMisses: number;
+  summaryCacheMissesAbsent: number;
+  summaryCacheMissesTranscriptChanged: number;
+  summaryCacheMissesSecretsOnly: number;
+  summaryTitlesRebuilt: number;
   summaryEntriesRead: number;
   storedRowsSelected: number;
 };
