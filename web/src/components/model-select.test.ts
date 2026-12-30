@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vite-plus/test";
-import { SUBSCRIPTION_MODELS, modelName, shortModelName } from "./model-select";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { ModelPicker, SUBSCRIPTION_MODELS, modelName, shortModelName } from "./model-select";
 
 const CHATGPT = "ChatGPT subscription";
 const CLAUDE = "Claude subscription";
@@ -40,9 +42,17 @@ describe("the model menu's subscription choices", () => {
   });
 });
 
-it("labels a saved Opus 5.5 choice as Opus 5.6 without offering the old id", () => {
-  expect(modelName("claude-opus-5-5")).toBe("Claude Opus 5.6");
-  expect(shortModelName("claude-opus-5-5")).toBe("Opus 5.6");
+it("preserves the historical Opus 5.5 label but shows Opus 5.6 for a saved picker choice", () => {
+  const saved = "claude-opus-5-5";
+
+  expect(modelName(saved)).toBe("Claude Opus 5.5");
+  expect(shortModelName(saved)).toBe("Opus 5.5");
+
+  const picker = renderToStaticMarkup(
+    createElement(ModelPicker, { value: saved, onChange: vi.fn() }),
+  );
+
+  expect(picker).toContain("<span>Claude Opus 5.6</span>");
   expect(SUBSCRIPTION_MODELS).toContainEqual({
     group: CLAUDE,
     value: "claude-opus-5-6",
