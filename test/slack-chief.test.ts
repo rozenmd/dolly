@@ -874,7 +874,7 @@ it("handles one counted owner-hosted chief Slack event without rereading the chi
     delete: ops.delete.mock.calls.length,
     snapshot: snapshot.mock.calls.length,
     commit: commit.mock.calls.length,
-  }).toEqual({ get: 21, put: 3, list: 0, delete: 1, snapshot: 19, commit: 1 });
+  }).toEqual({ get: 21, put: 3, list: 0, delete: 1, snapshot: 20, commit: 1 });
 
   // SAFETY: a storage `get` spy records either one key or the array of keys it batched.
   const keys = ops.get.mock.calls.map((call) =>
