@@ -7,6 +7,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import type { SavedSession } from "../src/session-contracts";
+import { CHIEF_KEY } from "../src/chief";
+import { sessionMetadataKey } from "../src/model-defaults";
 import { headers, signIn } from "./session";
 
 const owner = () => env.AGENT.getByName("owner");
@@ -26,6 +28,10 @@ const cold = async () => {
 beforeEach(async () => {
   await signIn();
   await production();
+  const chief = await seed([]);
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(CHIEF_KEY, { session: chief.id, conversation: chief.conversation }),
+  );
 });
 
 afterEach(async () => {
@@ -36,7 +42,7 @@ afterEach(async () => {
 });
 
 const summaryKey = (id: ConversationId) => `session-transcript-summary:${id}`;
-const tourTail = "Fixture details beyond the title";
+const promptTail = "Fixture details beyond the title";
 const unused = "synthetic-fixture-unrelated-secret";
 const mask = "[redacted]";
 
@@ -77,7 +83,10 @@ async function seed(entries: readonly EntryDraft[]) {
       return { conversation: conversation.id, entries: ids, id: crypto.randomUUID() };
     }, BACKGROUND_CONTEXT);
 
-    await state.storage.put(`session:${session.id}`, session.conversation);
+    await state.storage.put({
+      [`session:${session.id}`]: session.conversation,
+      [sessionMetadataKey(session.conversation)]: { createdAt: 100 },
+    });
 
     return session;
   });
@@ -236,7 +245,7 @@ it.each(Object.entries(secrets))(
         const plain = `${before}${value}${suffix} trailing words`;
 
         const session = await seed([
-          input(`${plain}\n${tourTail}`),
+          input(`${plain}\n${promptTail}`),
           input("Follow-up", 200),
           pullEntry,
         ]);
@@ -268,7 +277,7 @@ it.each(Object.entries(secrets))(
         updatedAt: 200,
       });
       expect(current.redaction).not.toBe(prior.redaction);
-      expect(JSON.stringify(current)).not.toContain(tourTail);
+      expect(JSON.stringify(current)).not.toContain(promptTail);
 
       for (const currentValue of Object.values(secrets)) {
         expect(title).not.toContain(currentValue);
@@ -321,7 +330,7 @@ it("matches fresh full reads across prompt forms and repeated credential changes
         input([
           { type: "text", text: "   " },
           { type: "text", text: `${second} then ${first}` },
-          { type: "text", text: tourTail },
+          { type: "text", text: promptTail },
         ]),
       ],
       locator: 0,
@@ -348,7 +357,7 @@ it("matches fresh full reads across prompt forms and repeated credential changes
       const summary = await saved(session);
       expect(summary.titleEntryId).toBe(locator === null ? null : session.entries[locator]);
       expect(row(rebuilt, session).title).not.toContain(key);
-      expect(JSON.stringify(summary)).not.toContain(tourTail);
+      expect(JSON.stringify(summary)).not.toContain(promptTail);
 
       if (locator !== null) reads++;
     }
@@ -385,21 +394,29 @@ it.each(["older summary", "missing entry", "foreign entry", "unusable prompt"] a
   async (failure) => {
     const secret = "synthetic-fixture-first-rotation";
 
+    const foreign = await seed([{ kind: "pi.reset" }, input("A different conversation's prompt")]);
+
     const session = await seed([
       input(`Before ${secret} after`),
       input("   "),
       input("Follow-up", 300),
     ]);
 
-    const foreign = await seed([input("A different conversation's prompt")]);
+    if (failure === "missing entry") {
+      await runInDurableObject(owner(), (_, state) => {
+        state.storage.sql.exec("DELETE FROM entries WHERE id = ?", foreign.entries[0]);
+      });
+      await cold();
+    }
+
     const initial = await list();
     const summary = await saved(session);
     const { titleEntryId: locator, ...older } = summary;
     expect(locator).toBe(session.entries[0]);
 
     const badLocators = {
-      "missing entry": 1_000_000,
-      "foreign entry": foreign.entries[0],
+      "missing entry": foreign.entries[0],
+      "foreign entry": foreign.entries[1],
       "unusable prompt": session.entries[1],
     };
 
@@ -420,7 +437,7 @@ it.each(["older summary", "missing entry", "foreign entry", "unusable prompt"] a
     expect((await saved(session)).titleEntryId).toBe(session.entries[0]);
     expectWork(log, {
       summaryCacheMissesSecretsOnly: 2,
-      summaryEntriesRead: 7,
+      summaryEntriesRead: failure === "unusable prompt" ? 8 : 7,
       summaryTitlesRebuilt: 1,
     });
 
@@ -508,6 +525,6 @@ it("distinguishes all miss reasons in both diagnostic rows without logging fixtu
       expect(serialized).not.toContain(canary);
 
     for (const { conversation } of [kept, changed, absent])
-      expect(serialized).not.toContain(JSON.stringify(conversation));
+      expect(serialized).not.toContain(JSON.stringify(String(conversation)));
   }
 });
