@@ -93,6 +93,7 @@ test("list traffic in a visible settled tab", async ({ page }) => {
   });
   await page.setViewportSize({ width: 1280, height: 800 });
   if (idleFill) {
+    const cacheKey = process.env.LIST_TRAFFIC_CACHE_KEY ?? "dolly.sessions.cache.v3";
     // Observe real time and tab visibility without advancing clocks, dispatching focus,
     // synthesizing polls, or sending any requests to workerd during the idle window.
     await page.route("**/api/**", (route) => {
@@ -101,9 +102,9 @@ test("list traffic in a visible settled tab", async ({ page }) => {
         record({ browserWrite: req.method(), path: new URL(req.url()).pathname });
       // Observe only. The CDP fixture falls through to the next route or real proxy.
     });
-    await page.addInitScript(() => {
+    await page.addInitScript((key) => {
       globalThis.idleFillWindow = {
-        entry: localStorage.getItem("dolly.sessions.cache.v2"),
+        entry: localStorage.getItem(key),
         cache: localStorage.getItem("dolly.sessions.cache.v1"),
         validator: localStorage.getItem("dolly.sessions.version.v1"),
         visibility: [document.visibilityState],
@@ -111,7 +112,7 @@ test("list traffic in a visible settled tab", async ({ page }) => {
       document.addEventListener("visibilitychange", () =>
         globalThis.idleFillWindow.visibility.push(document.visibilityState),
       );
-    });
+    }, cacheKey);
     try {
       await page.goto("/feed"); // No selected transcript, seen write or targeted /row lookup.
       await expect.poll(() => sockets[0]?.readyState).toBe(1);
@@ -129,11 +130,14 @@ test("list traffic in a visible settled tab", async ({ page }) => {
       record({
         fillAfter: fillState(),
         tab: await page.evaluate(() => globalThis.idleFillWindow),
-        persisted: await page.evaluate(() => ({
-          entry: localStorage.getItem("dolly.sessions.cache.v2"),
-          rows: localStorage.getItem("dolly.sessions.cache.v1"),
-          version: localStorage.getItem("dolly.sessions.version.v1"),
-        })),
+        persisted: await page.evaluate(
+          (key) => ({
+            entry: localStorage.getItem(key),
+            rows: localStorage.getItem("dolly.sessions.cache.v1"),
+            version: localStorage.getItem("dolly.sessions.version.v1"),
+          }),
+          cacheKey,
+        ),
       });
       const requests = trace.filter((e) => e.method);
       const [startup, ...polls] = requests;
