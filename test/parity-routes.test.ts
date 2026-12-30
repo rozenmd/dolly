@@ -7,7 +7,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { homeKey } from "../src/session-home";
-import { remoteParentKey } from "../src/session-facts";
+import { remoteFactsKey, remoteParentKey, type SessionFacts } from "../src/session-facts";
 import { mintPublicId } from "../src/session-id";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { reportTotals, type RowsReport } from "../src/rows-meter";
@@ -607,6 +607,566 @@ it("masks a row with the secrets owner has now, not the borrow it took a minute 
     vi.restoreAllMocks();
   }
 }, 60_000);
+
+const copyKey = "credential:anthropic";
+
+async function storeCopyCredential(secret: string) {
+  await runInDurableObject(ownerStub(), async (agent, state) => {
+    await state.storage.put(copyKey, { type: "api_key", key: secret });
+
+    agent["redaction"]?.invalidate();
+  });
+}
+
+const copiedFacts = (id: string) =>
+  runInDurableObject(ownerStub(), (_, state) =>
+    state.storage.get<SessionFacts>(remoteFactsKey(id)),
+  );
+
+const copiedList = (tag?: string) =>
+  SELF.fetch("https://worker/api/sessions?scope=all", {
+    headers: tag === undefined ? headers : { ...headers, "If-None-Match": tag },
+  });
+
+async function setListMode(mode: string | undefined) {
+  await runInDurableObject(ownerStub(), (agent) => {
+    agent["env"].DOLLY_TEST = mode;
+  });
+}
+
+async function startCopiedOrchestrator(home: Home, area: string, answer: string) {
+  home.script(scripted([{ say: answer }]));
+
+  await home.startWeb(area, { orchestrator: true, answer });
+  await runInDurableObject(home.stub, async (agent, state) => {
+    const conversation = agent["adopted"]?.conversation;
+
+    if (conversation === undefined) throw new Error("No adopted conversation");
+
+    const key = sessionMetadataKey(conversation);
+    const metadata = await state.storage.get<SessionMetadata>(key);
+
+    if (metadata === undefined) throw new Error("No orchestrator metadata");
+
+    const { scopeDescription: _scope, ...legacy } = metadata;
+
+    await state.storage.put(key, legacy);
+  });
+}
+
+it("reads copied titles and areas with the current credential without changing the list baseline", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+  const mode = env.DOLLY_TEST;
+  const secret = "sample-credential-for-copied-rows";
+  const area = `Routing ${secret}`;
+  const title = `Review ${secret} later`;
+  const expected = { title: "Review [redacted] later", area: "Routing [redacted]" };
+  const localTitle = `Local ${secret.slice(0, 4)}`;
+  const marker = "shorebird";
+
+  try {
+    await startCopiedOrchestrator(home, area, `Ready to review ${marker}`);
+
+    const renamed = await home.route("PUT", `/api/sessions/${home.publicId}/title`, { title });
+
+    expect(renamed.status).toBe(200);
+
+    await expect
+      .poll(() => copiedFacts(home.publicId))
+      .toMatchObject({
+        row: { title, area },
+        running: false,
+      });
+
+    const copy = await copiedFacts(home.publicId);
+
+    expect(copy?.seq).toBeGreaterThan(0);
+
+    const owner = ownerStub();
+    const local = await owner.createSession({});
+
+    if (!("id" in local)) throw new Error("Could not create control session");
+
+    expect(await owner.renameSession(local.id, localTitle)).toMatchObject({ title: localTitle });
+
+    await setListMode("0");
+    await (await copiedList()).text();
+
+    const first = await copiedList();
+    const tag = first.headers.get("ETag");
+
+    if (tag === null) throw new Error("List has no validator");
+
+    expect(first.status).toBe(200);
+    expect(
+      (await first.json<SavedSession[]>()).find((row) => row.id === home.publicId),
+    ).toMatchObject({ title, area });
+
+    const counts = first.headers.get("X-Dolly-Counts");
+
+    const proof = () =>
+      runInDurableObject(ownerStub(), (_, state) => state.storage.kv.get("session-list-proof:all"));
+
+    const before = await proof();
+    const info = vi.spyOn(console, "info");
+    const warn = vi.spyOn(console, "warn");
+
+    expect(before).toBeDefined();
+
+    await storeCopyCredential(secret);
+
+    expect.soft(await owner.sessionRow(home.publicId)).toMatchObject(expected);
+    expect(info).toHaveBeenCalledWith(
+      "session_list_serve",
+      expect.objectContaining({ single: true, path: "live_fallback" }),
+    );
+
+    const ageBaseline = () =>
+      runInDurableObject(owner, (agent) => {
+        const held = agent["sessionsCache"].get("all");
+
+        if (held === undefined) throw new Error("List baseline was not retained");
+
+        agent["sessionsCache"].set("all", { ...held, builtAt: Date.now() - 60_000 });
+      });
+
+    for (const path of ["stored", "live_fallback"]) {
+      if (path === "live_fallback") await ageBaseline();
+      info.mockClear();
+
+      const response = await copiedList();
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("ETag")).toBe(tag);
+      expect(response.headers.get("X-Dolly-Counts")).toBe(counts);
+
+      const rows = await response.json<SavedSession[]>();
+
+      expect
+        .soft(
+          rows.find((row) => row.id === home.publicId),
+          path,
+        )
+        .toMatchObject(expected);
+      expect(rows.find((row) => row.id === local.id)).toMatchObject({ title: localTitle });
+      expect(info).toHaveBeenCalledWith("session_list_serve", expect.objectContaining({ path }));
+    }
+
+    expect(await proof()).toEqual(before);
+
+    expect.soft(await owner.remoteSessionRow(home.publicId)).toMatchObject(expected);
+
+    const instructions = await home.route("GET", "/api/instructions");
+
+    expect(instructions.status).toBe(200);
+    expect.soft(await instructions.json()).toMatchObject({
+      scopes: expect.arrayContaining([
+        expect.objectContaining({ id: home.publicId, title: expected.title }),
+      ]),
+    });
+
+    const unchanged = async () => {
+      const response = await copiedList(tag);
+
+      expect(response.status).toBe(304);
+      expect(response.headers.get("ETag")).toBe(tag);
+      expect(response.headers.get("X-Dolly-Counts")).toBe(counts);
+      expect(await response.text()).toBe("");
+    };
+
+    await unchanged();
+    await ageBaseline();
+
+    info.mockClear();
+
+    await unchanged();
+
+    expect(info).toHaveBeenCalledWith(
+      "session_list_serve",
+      expect.objectContaining({
+        path: "live_fallback",
+        reason: "authoritative",
+        baseline: "older_than_limit",
+      }),
+    );
+
+    await abortAllDurableObjects();
+    await setListMode("0");
+    await unchanged();
+
+    expect(await proof()).toEqual(before);
+    expect(warn).not.toHaveBeenCalledWith("session_list_drift", expect.anything());
+    expect(await copiedFacts(home.publicId)).toEqual(copy);
+
+    const reader = new Home("session-object");
+
+    const requests = [
+      { action: "list_sessions" },
+      { action: "search_sessions", query: marker, session: home.publicId },
+      { action: "read_session", session: home.publicId },
+    ] as const;
+
+    reader.script(
+      scripted([
+        ...requests.map((request) => ({ call: { name: "dolly", arguments: () => request } })),
+        { say: "Read the session" },
+      ]),
+    );
+
+    await reader.startWeb("Find the review", { answer: "Read the session" });
+
+    const results = await reader.toolResults();
+
+    expect(results.map(({ tool, isError }) => ({ tool, isError }))).toEqual(
+      requests.map(() => ({ tool: "dolly", isError: false })),
+    );
+
+    const projected = await Promise.all(
+      requests.map((request) => ownerStub().selfQueryFor({ caller: reader.publicId, request })),
+    );
+
+    const answers = [
+      {
+        sessions: expect.arrayContaining([
+          expect.objectContaining({ id: home.publicId, ...expected }),
+        ]),
+      },
+      {
+        hits: expect.arrayContaining([
+          expect.objectContaining({ session: home.publicId, title: expected.title }),
+        ]),
+      },
+      { session: { id: home.publicId, title: expected.title } },
+    ];
+
+    for (const [index, answer] of answers.entries()) {
+      const result = results[index];
+
+      if (result === undefined) throw new Error("Missing dolly tool result");
+
+      expect.soft(projected[index]).toMatchObject({ ok: true, ...answer });
+      expect.soft(json(result.text)).toMatchObject({ ok: true, ...answer });
+    }
+
+    expect(await copiedFacts(home.publicId)).toEqual(copy);
+  } finally {
+    await setListMode(mode);
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+}, 60_000);
+
+it("masks every original range in the copied title and area", async () => {
+  await prepare("session-object");
+
+  const cases = [
+    {
+      text: "abcd at start, abcd inside, ends abcd",
+      secrets: ["abcd"],
+      result: "[redacted] at start, [redacted] inside, ends [redacted]",
+    },
+    { text: "abcdef", secrets: ["abcdef"], result: "[redacted]" },
+    { text: "Cut abc", secrets: ["abcdef"], result: "Cut abc" },
+    { text: "Cut abcd", secrets: ["abcdef"], result: "Cut [redacted]" },
+    { text: "Cut abcde", secrets: ["abcdef", "abcd000"], result: "Cut [redacted]" },
+    { text: "abcdef", secrets: ["abcd", "abcdef"], result: "[redacted]" },
+    { text: "abcdef", secrets: ["abcdef", "abcd"], result: "[redacted]" },
+    { text: "abcdef", secrets: ["abcd", "cdef"], result: "[redacted]" },
+    { text: "abababa", secrets: ["ababa"], result: "[redacted]" },
+    { text: "End abcde", secrets: ["abcdef", "cde"], result: "End [redacted]" },
+    { text: "x".repeat(80), secrets: ["abcdef", ""], result: "x".repeat(80) },
+    {
+      text: "[redacted] abcdef",
+      secrets: ["abcdef", "redacted"],
+      result: "[[redacted]] [redacted]",
+    },
+    { text: "[redacted] abcdef", secrets: ["abcdef"], result: "[redacted] [redacted]" },
+    { text: "z".repeat(75) + "abcde", secrets: ["abcdef"], result: "z".repeat(75) + "[redacted]" },
+    {
+      text: "z".repeat(76) + "abc🎈".slice(0, 4),
+      secrets: ["abc🎈tail"],
+      result: "z".repeat(76) + "[redacted]",
+    },
+    { text: "Original", secrets: [""], result: "Original" },
+  ];
+
+  const publicId = mintPublicId();
+
+  try {
+    await runInDurableObject(ownerStub(), async (agent) => {
+      const redaction = agent["redaction"];
+
+      if (redaction === undefined) throw new Error("Owner has no redaction service");
+
+      const secrets = vi.spyOn(redaction, "current");
+
+      agent["homesRecorded"] = true;
+
+      for (const [index, { text, secrets: current, result }] of cases.entries()) {
+        const at = Date.now();
+
+        const saved = await agent["remoteFacts"].save({
+          publicId,
+          seq: index + 1,
+          running: false,
+          at,
+          row: {
+            id: publicId,
+            title: text,
+            area: text,
+            model: "Example",
+            repository: "",
+            updatedAt: at,
+          },
+        });
+
+        expect(saved.stored).toBe(true);
+        secrets.mockResolvedValue(current);
+
+        const row = await agent.remoteSessionRow(publicId);
+
+        expect
+          .soft(JSON.stringify([row?.title, row?.area]), JSON.stringify({ text, current }))
+          .toBe(JSON.stringify([result, result]));
+      }
+    });
+  } finally {
+    vi.restoreAllMocks();
+    await abortAllDurableObjects();
+  }
+}, 60_000);
+
+it("masks a queued copied row using the credential at send time without reordering frames", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+  const owner = ownerStub();
+  const secret = "sample-credential-for-row-frame";
+  const area = `Routing ${secret}`;
+  let socket: WebSocket | null = null;
+
+  try {
+    await startCopiedOrchestrator(home, "Routing", "Ready");
+
+    const renamed = await home.route("PUT", `/api/sessions/${home.publicId}/title`, {
+      title: "Ready for review",
+    });
+
+    expect(renamed.status).toBe(200);
+
+    await expect
+      .poll(() => copiedFacts(home.publicId))
+      .toMatchObject({
+        row: { title: "Ready for review", area: "Routing" },
+        running: false,
+      });
+
+    const copy = await copiedFacts(home.publicId);
+
+    if (copy === undefined) throw new Error("No copied row");
+
+    await (await copiedList()).text();
+
+    const response = await SELF.fetch("https://worker/api/events", {
+      headers: { ...headers, Upgrade: "websocket" },
+    });
+
+    expect(response.status).toBe(101);
+
+    socket = response.webSocket;
+
+    if (socket === null) throw new Error("No session feed socket");
+
+    const frames: Array<{
+      type: string;
+      version: number;
+      previous?: number;
+      rows?: SavedSession[];
+    }> = [];
+
+    socket.accept();
+    socket.addEventListener("message", (event) => {
+      frames.push(JSON.parse(String(event.data)));
+    });
+
+    const first = await runInDurableObject(owner, async (agent) => {
+      const previous = agent["sessionsVersion"];
+
+      expect(
+        await agent.sessionFacts({
+          ...copy,
+          seq: copy.seq + 1,
+          row: { ...copy.row, title: "First frame" },
+        }),
+      ).toMatchObject({ stored: true });
+
+      return { previous, version: agent["sessionsVersion"] };
+    });
+
+    await expect.poll(() => frames.length).toBe(1);
+
+    const second = await runInDurableObject(owner, async (agent, state) => {
+      const feed = agent["sessionsFeed"];
+
+      feed["lastAnnouncedAt"] = Date.now();
+
+      expect(
+        await agent.sessionFacts({
+          ...copy,
+          seq: copy.seq + 2,
+          row: { ...copy.row, title: `Second ${secret}`, area },
+        }),
+      ).toMatchObject({ stored: true });
+
+      expect(feed["pending"]?.rows.get(home.publicId)).toMatchObject({
+        title: `Second ${secret}`,
+        area,
+      });
+
+      await state.storage.put(copyKey, { type: "api_key", key: secret });
+
+      agent["redaction"]?.invalidate();
+
+      return agent["sessionsVersion"];
+    });
+
+    await expect.poll(() => frames.length, { timeout: 3_000 }).toBe(2);
+
+    expect(first.version).toBeGreaterThan(first.previous);
+    expect(second).toBeGreaterThan(first.version);
+    expect(frames).toMatchObject([
+      {
+        type: "sessions",
+        ...first,
+        rows: [{ id: home.publicId, title: "First frame", area: "Routing" }],
+      },
+      {
+        type: "sessions",
+        previous: first.version,
+        version: second,
+        rows: [{ id: home.publicId, title: "Second [redacted]", area: "Routing [redacted]" }],
+      },
+    ]);
+    expect(await copiedFacts(home.publicId)).toMatchObject({
+      seq: copy.seq + 2,
+      row: { title: `Second ${secret}`, area },
+    });
+  } finally {
+    socket?.close();
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+}, 60_000);
+
+it.each(["resolves", "rejects"] as const)(
+  "keeps copied row frames in order when the first credential read is slow and %s",
+  async (outcome) => {
+    await prepare("session-object");
+
+    const home = new Home("session-object");
+    const owner = ownerStub();
+    const secret = "sample-credential-for-ordered-frames";
+    let socket: WebSocket | null = null;
+
+    try {
+      await startCopiedOrchestrator(home, "Routing", "Ready");
+      await expect.poll(() => copiedFacts(home.publicId)).toMatchObject({ running: false });
+
+      const copy = await copiedFacts(home.publicId);
+
+      if (copy === undefined) throw new Error("No copied row");
+
+      const response = await SELF.fetch("https://worker/api/events", {
+        headers: { ...headers, Upgrade: "websocket" },
+      });
+
+      expect(response.status).toBe(101);
+
+      socket = response.webSocket;
+
+      if (socket === null) throw new Error("No session feed socket");
+
+      const frames: unknown[] = [];
+
+      socket.accept();
+      socket.addEventListener("message", (event) => {
+        frames.push(JSON.parse(String(event.data)));
+      });
+
+      const previous = await runInDurableObject(owner, async (agent) => {
+        const redaction = agent["redaction"];
+
+        if (redaction === undefined) throw new Error("Owner has no redaction service");
+
+        const delayed = Promise.withResolvers<readonly string[]>();
+
+        const current = vi
+          .spyOn(redaction, "current")
+          .mockImplementationOnce(() => delayed.promise)
+          .mockResolvedValue([secret]);
+
+        const feed = agent["sessionsFeed"];
+        const baseline = agent["sessionsVersion"];
+
+        const announce = (version: number, title: string) => {
+          feed["lastAnnouncedAt"] = 0;
+          feed.announce({
+            previous: version - 1,
+            version,
+            rows: [{ ...copy.row, title: `${title} ${secret}`, area: `Routing ${secret}` }],
+          });
+        };
+
+        announce(baseline + 1, "First");
+
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        const started = current.mock.calls.length;
+
+        announce(baseline + 2, "Second");
+
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        if (started > 0 && outcome === "rejects")
+          delayed.reject(new Error("Credential read unavailable"));
+        else delayed.resolve([secret]);
+
+        return { baseline, started };
+      });
+
+      await expect.poll(() => frames.length, { timeout: 3_000 }).toBe(2);
+
+      const { baseline, started } = previous;
+
+      expect.soft(started).toBe(1);
+
+      if (outcome === "rejects") {
+        expect.soft(frames[0]).toEqual({ type: "sessions", version: baseline + 1 });
+      } else {
+        expect.soft(frames[0]).toMatchObject({
+          type: "sessions",
+          previous: baseline,
+          version: baseline + 1,
+          rows: [{ id: home.publicId, title: "First [redacted]", area: "Routing [redacted]" }],
+        });
+      }
+
+      expect.soft(frames[1]).toMatchObject({
+        type: "sessions",
+        previous: baseline + 1,
+        version: baseline + 2,
+        rows: [{ id: home.publicId, title: "Second [redacted]", area: "Routing [redacted]" }],
+      });
+    } finally {
+      socket?.close();
+      vi.restoreAllMocks();
+      await abortAllDurableObjects();
+    }
+  },
+  60_000,
+);
 
 it("answers a chief's child row from its own workspace, as owner does", async () => {
   await prepare("session-object");
