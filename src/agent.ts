@@ -210,6 +210,7 @@ import {
   branchFor,
   type WorkspaceState,
 } from "./workspace";
+import { WORKSPACE_DIFF_SCRIPT } from "./workspace-diff";
 import {
   PUBLIC_WRITE_RULE,
   type Visibility,
@@ -15925,7 +15926,7 @@ export class Agent extends DurableObject<Env> {
         case "wait_for_dependencies":
           return sandbox.waitForDependencies();
         case "diff":
-          return sandbox.run("git diff --binary HEAD");
+          return sandbox.run(WORKSPACE_DIFF_SCRIPT);
         case "commit":
           return sandbox.run(
             `git add -A && git commit -m ${shellQuote(input.message)}`,

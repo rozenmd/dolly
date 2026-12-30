@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
+const { WORKSPACE_DIFF_SCRIPT } = await import("../src/workspace-diff.ts");
+
 const script = fileURLToPath(new URL("../container/checkout.sh", import.meta.url));
 
 test("partial-clone local setup fetches fresh refs, supports exact revisions and never resets existing work", () => {
@@ -126,10 +128,15 @@ with tempfile.TemporaryDirectory() as temporary:
         retry.mkdir()
         failed = subprocess.run(["sh", sys.argv[1], remote, "missing-ref", "dolly/retry", str(retry)], capture_output=True)
         assert failed.returncode != 0
-        assert b"checkout: remote default branch is main; use ref main or omit ref" in failed.stderr
+        assert b"checkout: could not fetch ref missing-ref; the remote default branch is main. This session keeps its configured ref; start a new session with ref main or no ref" in failed.stderr
         assert not (retry / "repo").exists()
         assert not list(retry.glob("setup.*"))
         run("sh", sys.argv[1], remote, "HEAD", "dolly/retry", str(retry))
+        (retry / "repo/tracked").write_text("changed")
+        run("git", "-C", str(retry / "repo"), "add", ".")
+        diff = run("bash", "-lc", sys.argv[2], cwd=retry / "repo")
+        assert "-latest" in diff and "+changed" in diff, diff
+        assert diff == run("git", "-C", str(retry / "repo"), "diff", "--binary", "HEAD")
         unsafe = root / "unsafe"
         (unsafe / "repo").mkdir(parents=True)
         (unsafe / "repo/preserve").write_text("unacknowledged")
@@ -139,17 +146,38 @@ with tempfile.TemporaryDirectory() as temporary:
         empty_remote = root / "empty-remote.git"
         run("git", "init", "--bare", "-b", "main", str(empty_remote))
         empty_remote_url = f"git://127.0.0.1:{port}/empty-remote.git"
-        for index, ref in enumerate(["main", "HEAD"]):
+        for index, ref in enumerate(["refs/tags/v1", "tags/v1", first, "a" * 64]):
+            empty_pin = root / f"empty-pin-{index}"
+            empty_pin.mkdir()
+            failed = subprocess.run(["sh", sys.argv[1], empty_remote_url, ref, "dolly/session-empty", str(empty_pin)], capture_output=True)
+            assert failed.returncode != 0
+            assert not (empty_pin / "ready").exists()
+            assert not (empty_pin / "repo").exists()
+        unborn = root / "unborn-bin"
+        unborn.mkdir()
+        real_git = run("sh", "-c", "command -v git")
+        (unborn / "git").write_text(f"""#!/bin/sh
+case " $* " in *" ls-remote --symref "*) printf 'ref: refs/heads/main\\tHEAD\\n' ;; esac
+exec {real_git} "$@"
+""")
+        (unborn / "git").chmod(0o755)
+        advertised_env = {**os.environ, "PATH": str(unborn) + ":" + os.environ["PATH"]}
+        for index, (ref, env) in enumerate([("main", None), ("HEAD", None), ("refs/heads/main", None), ("main", advertised_env)]):
             empty_workspace = root / f"empty-{index}"
             empty_workspace.mkdir()
-            empty_source = run("sh", sys.argv[1], empty_remote_url, ref, "dolly/session-empty", str(empty_workspace))
+            empty_source = run("sh", sys.argv[1], empty_remote_url, ref, "dolly/session-empty", str(empty_workspace), env=env)
             assert empty_source.splitlines()[0] == "checkout: fresh"
             assert empty_source.splitlines()[-1] == "checkout-source: base"
             empty_repo = empty_workspace / "repo"
             assert run("git", "-C", str(empty_repo), "symbolic-ref", "HEAD") == "refs/heads/dolly/session-empty"
             assert run("git", "-C", str(empty_repo), "status", "--short", "--branch") == "## No commits yet on dolly/session-empty"
             (empty_repo / "first").write_text("initial")
+            assert run("git", "-C", str(empty_repo), "for-each-ref") == ""
+            assert subprocess.run([real_git, "-C", str(empty_repo), "symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).returncode == 1
+            assert run("bash", "-lc", sys.argv[2], cwd=empty_repo) == ""
             run("git", "-C", str(empty_repo), "add", ".")
+            diff = run("bash", "-lc", sys.argv[2], cwd=empty_repo)
+            assert "new file mode" in diff and "+initial" in diff, diff
             run("git", "-C", str(empty_repo), "commit", "-m", "initial")
             assert run("git", "-C", str(empty_repo), "rev-parse", "HEAD")
     finally:
@@ -157,6 +185,7 @@ with tempfile.TemporaryDirectory() as temporary:
         daemon.wait(timeout=5)
 `,
       script,
+      WORKSPACE_DIFF_SCRIPT,
     ],
     { encoding: "utf8", timeout: 20000 },
   );

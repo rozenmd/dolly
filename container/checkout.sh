@@ -24,8 +24,13 @@ workref=
 if test "${DOLLY_CHECKOUT_BASE_ONLY:-}" != 1; then workref="refs/heads/$branch"; fi
 advertised=$(git -C "$setup/repo" ls-remote --symref -- origin HEAD ${workref:+"$workref"})
 default=$(printf '%s\n' "$advertised" | sed -n 's|^ref: refs/heads/\(.*\)	HEAD$|\1|p')
-empty=
-if ! printf '%s\n' "$advertised" | grep -q '^[0-9a-f]'; then
+empty= pinned=
+case "$ref" in
+  refs/heads/*) ;;
+  refs/* | tags/*) pinned=1 ;;
+  *) if printf '%s\n' "$ref" | grep -Eiq '^([0-9a-f]{40}|[0-9a-f]{64})$'; then pinned=1; fi ;;
+esac
+if test -z "$pinned" && ! printf '%s\n' "$advertised" | grep -q '^[0-9a-f]'; then
   remaining=$(git -C "$setup/repo" ls-remote -- origin) || exit 1
   if ! printf '%s\n' "$remaining" | grep -q '^[0-9a-f]'; then empty=1; fi
 fi
@@ -50,14 +55,19 @@ if test -z "$empty"; then
   if ! timeout 45 git -C "$setup/repo" -c protocol.file.allow=never fetch --filter=blob:none --no-tags -- origin "$@"; then
     phase shallow_fetch
     if ! git -C "$setup/repo" -c protocol.file.allow=never fetch --depth=1 --no-tags -- origin "$@"; then
-      if test -n "$default"; then
-        printf 'checkout: remote default branch is %s; use ref %s or omit ref\n' "$default" "$default" >&2
-      fi
+      case "$ref" in
+        HEAD | "$default" | "refs/heads/$default") ;;
+        *)
+          if test -n "$default"; then
+            printf 'checkout: could not fetch ref %s; the remote default branch is %s. This session keeps its configured ref; start a new session with ref %s or no ref\n' "$ref" "$default" "$default" >&2
+          fi
+          ;;
+      esac
       exit 1
     fi
   fi
 fi
-if test -n "$default"; then
+if test -z "$empty" && test -n "$default"; then
   git -C "$setup/repo" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$default"
 fi
 phase git_checkout_branch
