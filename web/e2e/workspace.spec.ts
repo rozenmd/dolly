@@ -766,7 +766,7 @@ test("connects Claude without ChatGPT, explicitly tests Worker inference, and st
     "Hello from Claude",
   );
   expect(selectedModel).toBe("claude-haiku-5-5");
-  expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2"))).not.toContain(
+  expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v3"))).not.toContain(
     token,
   );
   await page.reload();

@@ -4,7 +4,7 @@ import { readSessionCache } from "../src/lib/api";
 
 const cache = async (page: Page) =>
   readSessionCache(
-    await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2") ?? ""),
+    await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v3") ?? ""),
   );
 
 const task = { id: "task", model: "gpt-6-sol", repository: "", title: "Original", updatedAt: 1 };
@@ -95,6 +95,166 @@ test.beforeEach(async ({ page }) => {
 
     return route.fulfill({ json: { state: "connected" } });
   });
+});
+
+for (const format of ["v2", "v1"] as const) {
+  for (const firstFails of [false, true]) {
+    test(`starts with a fresh list from ${format}${firstFails ? " when the first request fails" : ""}`, async ({
+      page,
+    }) => {
+      const oldTitle = "Previously saved example";
+      const current = { ...task, title: "Current server example" };
+
+      await page.addInitScript(
+        ({ format, row }) => {
+          const seeded = "test:saved-list-seeded";
+
+          if (sessionStorage.getItem(seeded) === null) {
+            sessionStorage.setItem(seeded, "yes");
+
+            if (format === "v2") {
+              localStorage.setItem(
+                "dolly.sessions.cache.v2",
+                JSON.stringify({ rows: [row], version: 40, activeCount: 1 }),
+              );
+            } else {
+              localStorage.setItem("dolly.sessions.cache.v1", JSON.stringify([row]));
+              localStorage.setItem("dolly.sessions.version.v1", "40");
+            }
+          }
+
+          new MutationObserver((changes) => {
+            if (
+              document.body?.textContent.includes(row.title) ||
+              changes.some(
+                (change) =>
+                  [...change.addedNodes].some((node) => node.textContent?.includes(row.title)) ||
+                  change.oldValue?.includes(row.title),
+              )
+            )
+              document.documentElement.dataset.oldListRendered = "yes";
+          }).observe(document, {
+            subtree: true,
+            childList: true,
+            characterData: true,
+            characterDataOldValue: true,
+          });
+        },
+        { format, row: { ...task, id: "old-task", title: oldTitle } },
+      );
+
+      const first = Promise.withResolvers<void>();
+      const retry = Promise.withResolvers<void>();
+      const revalidate = Promise.withResolvers<void>();
+      const revalidated = Promise.withResolvers<void>();
+      const validators: (string | undefined)[] = [];
+      let reloading = false;
+
+      await page.route("**/api/sessions?scope=active", async (route) => {
+        validators.push(route.request().headers()["if-none-match"]);
+
+        if (reloading) {
+          await revalidate.promise;
+          await route.fulfill({ status: 304, headers: { ETag: '"41:active"' } });
+          revalidated.resolve();
+
+          return;
+        }
+
+        if (validators.length === 1) {
+          await first.promise;
+
+          if (firstFails)
+            return route.fulfill({ status: 502, json: { error: "List unavailable" } });
+        } else await retry.promise;
+
+        return route.fulfill({ json: [current], headers: { ETag: '"41:active"' } });
+      });
+
+      const noOldTitle = async () => {
+        await page.afterPaint();
+        await expect(page.getByText(oldTitle, { exact: true })).toHaveCount(0);
+        expect(
+          await page.evaluate(() => document.documentElement.dataset.oldListRendered),
+        ).toBeUndefined();
+      };
+
+      const oldKeys = () =>
+        page.evaluate(() => [
+          localStorage.getItem("dolly.sessions.cache.v2"),
+          localStorage.getItem("dolly.sessions.cache.v1"),
+          localStorage.getItem("dolly.sessions.version.v1"),
+        ]);
+
+      const currentHeading = page.getByRole("heading", { name: current.title, exact: true });
+
+      try {
+        await page.goto("/");
+        await expect.poll(() => validators.length).toBe(1);
+        await noOldTitle();
+        expect(validators).toEqual([undefined]);
+        expect(await oldKeys()).toEqual([null, null, null]);
+        first.resolve();
+
+        if (firstFails) {
+          await expect(page.getByRole("alert")).toContainText("Couldn't load your sessions");
+          await noOldTitle();
+          expect(await oldKeys()).toEqual([null, null, null]);
+          await page.getByRole("button", { name: "Retry now" }).click();
+          await expect.poll(() => validators).toEqual([undefined, undefined]);
+          retry.resolve();
+        }
+
+        await expect(currentHeading).toBeVisible();
+        await noOldTitle();
+        expect(await oldKeys()).toEqual([null, null, null]);
+        await expect
+          .poll(async () => {
+            const saved = readSessionCache(
+              await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v3") ?? ""),
+            );
+
+            return { titles: saved?.rows.map((row) => row.title), proof: saved?.proof };
+          })
+          .toEqual({ titles: [current.title], proof: { version: 41, activeCount: 1 } });
+
+        const offered = [...validators, '"41:active"'];
+
+        reloading = true;
+
+        await page.reload();
+        await expect.poll(() => validators).toEqual(offered);
+        await expect(currentHeading).toBeVisible();
+        revalidate.resolve();
+
+        await revalidated.promise;
+        await noOldTitle();
+        await expect(currentHeading).toBeVisible();
+        expect(validators).toEqual(offered);
+      } finally {
+        first.resolve();
+        retry.resolve();
+        revalidate.resolve();
+      }
+    });
+  }
+}
+
+test("loads the server list when browser storage cannot be read or written", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "localStorage", {
+      get() {
+        throw new DOMException("Storage unavailable", "SecurityError");
+      },
+    });
+  });
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
+  expect(reads).toEqual(["active:none"]);
+
+  await page.reload();
+  await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
+  expect(reads).toEqual(["active:none", "active:none"]);
 });
 
 test("replaces held rows, skips unloaded rows and coalesces version invalidations", async ({
@@ -318,7 +478,7 @@ test("a cached startup validates first and coalesces the feed burst its 304 didn
   const flush = await holdDebounces(page);
   await page.addInitScript((row) => {
     localStorage.setItem(
-      "dolly.sessions.cache.v2",
+      "dolly.sessions.cache.v3",
       JSON.stringify({ rows: [row], version: 40, activeCount: 1 }),
     );
   }, task);
@@ -463,7 +623,7 @@ test("retries a discarded Pinned refresh after a concurrent Archived refusal", a
     await expect
       .poll(() =>
         page.evaluate(
-          (title) => localStorage.getItem("dolly.sessions.cache.v2")?.includes(title),
+          (title) => localStorage.getItem("dolly.sessions.cache.v3")?.includes(title),
           review.title,
         ),
       )
@@ -486,7 +646,7 @@ test("retries a discarded Pinned refresh after a concurrent Archived refusal", a
   await expect
     .poll(() =>
       page.evaluate(
-        (title) => localStorage.getItem("dolly.sessions.cache.v2")?.includes(title),
+        (title) => localStorage.getItem("dolly.sessions.cache.v3")?.includes(title),
         review.title,
       ),
     )
@@ -499,7 +659,7 @@ test("accepts Active startup after the server resets below the cached validator"
   const flush = await holdDebounces(page);
   await page.addInitScript((row) => {
     localStorage.setItem(
-      "dolly.sessions.cache.v2",
+      "dolly.sessions.cache.v3",
       JSON.stringify({ rows: [{ ...row, title: "Before reset" }], version: 200, activeCount: 1 }),
     );
   }, task);
@@ -542,15 +702,41 @@ test("legacy zero and unversioned responses never become conditional list reques
   expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.version.v1"))).toBeNull();
 });
 
-for (const body of [null, '[{"id":"malformed"}]', JSON.stringify([task])]) {
-  test(`never trusts a separate legacy version, even with rows: ${body}`, async ({ page }) => {
+for (const body of [
+  null,
+  '[{"id":"malformed"}]',
+  JSON.stringify([{ ...task, title: "Legacy example" }]),
+]) {
+  test(`discards a separate legacy version and any associated rows: ${body}`, async ({ page }) => {
     await page.addInitScript((serialized) => {
       if (serialized !== null) localStorage.setItem("dolly.sessions.cache.v1", serialized);
       localStorage.setItem("dolly.sessions.version.v1", "42");
     }, body);
-    await page.goto("/");
+    const release = Promise.withResolvers<void>();
+
+    await page.route("**/api/sessions?scope=active", async (route) => {
+      reads.push(`active:${route.request().headers()["if-none-match"] ?? "none"}`);
+      await release.promise;
+
+      return route.fulfill({ json: [task], headers: { ETag: '"1:active"' } });
+    });
+
+    try {
+      await page.goto("/");
+      await expect.poll(() => reads).toEqual(["active:none"]);
+      await expect(page.getByText("Legacy example", { exact: true })).toHaveCount(0);
+      expect(
+        await page.evaluate(() => [
+          localStorage.getItem("dolly.sessions.cache.v1"),
+          localStorage.getItem("dolly.sessions.version.v1"),
+        ]),
+      ).toEqual([null, null]);
+    } finally {
+      release.resolve();
+    }
+
     await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
-    expect(reads).toEqual(["active:none"]);
+    await expect(page.getByText("Legacy example", { exact: true })).toHaveCount(0);
   });
 }
 
@@ -594,14 +780,14 @@ test("a failed cache write drops the stored proof and reload fetches the body", 
   await page.evaluate(() => {
     const set = Storage.prototype.setItem;
     Storage.prototype.setItem = function (key, value) {
-      if (key === "dolly.sessions.cache.v2") throw new DOMException("Full", "QuotaExceededError");
+      if (key === "dolly.sessions.cache.v3") throw new DOMException("Full", "QuotaExceededError");
       set.call(this, key, value);
     };
 
     window.dispatchEvent(new Event("focus"));
   });
   await expect(page.getByRole("heading", { name: "Version 42", exact: true })).toBeVisible();
-  expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2"))).toBeNull();
+  expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v3"))).toBeNull();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByRole("heading", { name: "Version 43", exact: true })).toBeVisible();
 
@@ -615,18 +801,18 @@ test("new and legacy writers cannot pair one tab's body with another tab's valid
   page,
 }) => {
   await page.addInitScript((row) => {
-    const key = "dolly.sessions.cache.v2";
+    const key = "dolly.sessions.cache.v3";
     localStorage.setItem(key, JSON.stringify({ rows: [row], version: 40, activeCount: 1 }));
+    const other = [{ ...row, title: "Other tab" }];
+    localStorage.setItem("dolly.sessions.cache.v1", JSON.stringify(other));
+    localStorage.setItem("dolly.sessions.version.v1", "41");
     const get = Storage.prototype.getItem;
     Storage.prototype.getItem = function (name) {
       const result = get.call(this, name);
 
       if (name === key) {
         Storage.prototype.getItem = get;
-        const other = [{ ...row, title: "Other tab" }];
         localStorage.setItem(key, JSON.stringify({ rows: other, version: 41, activeCount: 1 }));
-        localStorage.setItem("dolly.sessions.cache.v1", JSON.stringify(other));
-        localStorage.setItem("dolly.sessions.version.v1", "41");
       }
 
       return result;
@@ -653,7 +839,7 @@ for (const entry of [
     page,
   }) => {
     await page.addInitScript((snapshot) => {
-      localStorage.setItem("dolly.sessions.cache.v2", JSON.stringify(snapshot));
+      localStorage.setItem("dolly.sessions.cache.v3", JSON.stringify(snapshot));
       localStorage.setItem("dolly.sessions.version.v1", "bogus");
     }, entry);
     const gate = Promise.withResolvers<void>();
@@ -670,7 +856,7 @@ for (const entry of [
       await expect.poll(() => validators).toEqual([undefined]);
       expect(
         await page.evaluate(() => [
-          localStorage.getItem("dolly.sessions.cache.v2"),
+          localStorage.getItem("dolly.sessions.cache.v3"),
           localStorage.getItem("dolly.sessions.version.v1"),
         ]),
       ).toEqual([null, null]);
@@ -756,7 +942,7 @@ test("a startup 304 that lost its Active proof immediately catches up without a 
 }) => {
   await page.addInitScript((row) => {
     localStorage.setItem(
-      "dolly.sessions.cache.v2",
+      "dolly.sessions.cache.v3",
       JSON.stringify({ rows: [row], version: 40, activeCount: 1 }),
     );
   }, task);
@@ -821,7 +1007,7 @@ test("a startup 304 for Active reconciles a stale pinned review from the cache t
   await page.addInitScript(
     (rows) => {
       localStorage.setItem(
-        "dolly.sessions.cache.v2",
+        "dolly.sessions.cache.v3",
         JSON.stringify({ rows, version: 41, activeCount: 1 }),
       );
     },

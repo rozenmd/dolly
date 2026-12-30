@@ -170,7 +170,7 @@ async function remember(page: Page, cache: typeof fresh, sessionId = older.id) {
     ({ rows, sessionId }) => {
       localStorage.setItem("dolly.sessions.open.v1", JSON.stringify({ sessionId }));
 
-      if (rows.length) localStorage.setItem("dolly.sessions.cache.v1", JSON.stringify(rows));
+      if (rows.length) localStorage.setItem("dolly.sessions.cache.v3", JSON.stringify({ rows }));
     },
     { rows: cache, sessionId },
   );
@@ -355,7 +355,7 @@ for (const [width, height] of [
 
       const cached = async () =>
         readSessionCache(
-          await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2") ?? ""),
+          await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v3") ?? ""),
         )?.rows ?? [];
 
       await page.goto("/");

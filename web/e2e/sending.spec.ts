@@ -597,7 +597,7 @@ test("an acknowledged send keeps its sidebar row on remount without certifying i
 
   const cached = async () =>
     readSessionCache(
-      await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2") ?? ""),
+      await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v3") ?? ""),
     );
 
   expect((await cached())?.proof?.version).toBe(40);

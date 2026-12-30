@@ -220,7 +220,7 @@ test("renames the open session from its header", async ({ page }) => {
 });
 
 const cached = (page: Page) =>
-  page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2") ?? "");
+  page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v3") ?? "");
 
 test("a title still saving is shown but never cached in the browser", async ({ page }) => {
   const list = workspaces(page);
