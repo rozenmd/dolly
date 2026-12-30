@@ -297,7 +297,11 @@ type ModelRequest = typeof ModelRequestSchema.Type;
 
 const ModelRequestSchema = Schema.Struct({ input: Schema.Array(Schema.Unknown) });
 const UserMessage = Schema.Struct({ role: Schema.Literal("user"), content: Schema.Unknown });
-const ToolOutput = Schema.Struct({ type: Schema.Literal("function_call_output") });
+
+const ToolOutput = Schema.Struct({
+  type: Schema.Literal("function_call_output"),
+  output: Schema.String,
+});
 
 async function modelRequest(init: RequestInit | undefined) {
   const request: ModelRequest = Schema.decodeUnknownSync(Schema.fromJsonString(ModelRequestSchema))(
@@ -311,6 +315,9 @@ async function modelRequest(init: RequestInit | undefined) {
   return {
     lastUser: JSON.stringify(users.at(-1)?.content ?? ""),
     lastIsTool: Option.isSome(Schema.decodeUnknownOption(ToolOutput)(request.input.at(-1))),
+    toolOutputs: request.input.flatMap((item) =>
+      Option.toArray(Schema.decodeUnknownOption(ToolOutput)(item)).map(({ output }) => output),
+    ),
   };
 }
 
@@ -1111,6 +1118,59 @@ it("accepts the branch a spawn named, and refuses one it did not hand out", asyn
   ).toMatchObject({ ok: false, retry: false });
   expect(await ownerStored(`pr-owner:${repository}#71`)).toBeUndefined();
 }, 60_000);
+
+it.each(["owner", "session"] as const)(
+  "blocks all three PR mutations in a read-only worker hosted in %s before any GitHub write",
+  async (hosting) => {
+    const number = pull.number;
+
+    const operations = [
+      { action: "mark_pull_request_ready", repository, number },
+      { action: "convert_pull_request_to_draft", repository, number },
+      { action: "close_pull_request", repository, number, comment: "Superseded" },
+    ] as const;
+
+    let results: string[] = [];
+    mockFetch(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+
+      if (url.hostname === "api.github.com") return fakeGitHub(url, init);
+
+      const { toolOutputs } = await modelRequest(init);
+      const operation = operations[toolOutputs.length];
+
+      if (operation) {
+        pull.draft = operation.action !== "convert_pull_request_to_draft";
+
+        return toolCall("github", { operation });
+      }
+
+      results = toolOutputs;
+
+      return answer("Done");
+    });
+
+    const child = await remoteChild("Try each change to the pull request", {
+      mode: "ask",
+      ownerHosted: hosting === "owner",
+    });
+
+    await expect.poll(() => results, { timeout: 20_000 }).toHaveLength(3);
+    expect(results.map((result) => JSON.parse(result))).toEqual(
+      operations.map(() => expect.objectContaining({ ok: false, code: "read_only" })),
+    );
+    expect(pullMutations()).toEqual([]);
+    expect(sent.filter(({ path }) => path === `/repos/${repository}/pulls/${number}`)).toEqual([]);
+
+    expect(await ownerStored(`home:${child.publicId}`)).toBe(
+      hosting === "owner" ? undefined : child.home,
+    );
+
+    if (hosting === "owner")
+      await expect.poll(() => occurrences(owner(), child.publicId, "read_only")).toBe(3);
+  },
+  60_000,
+);
 
 it("leaves a read-only worker's messages from its parent alone, and refuses automation", async () => {
   const { publicId } = await remoteChild("Investigate", { mode: "ask" });

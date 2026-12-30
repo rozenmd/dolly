@@ -162,6 +162,8 @@ const github: FakeGitHub = {
   resolved: [],
 };
 
+let pullMutations: string[] = [];
+
 let verdicts: string[] = [];
 
 let handoffs: string[] = [];
@@ -177,6 +179,13 @@ let slackPosts: {
 function fakeGitHub(url: URL, init: RequestInit | undefined) {
   const path = url.pathname;
   const method = init?.method ?? "GET";
+
+  if (
+    (method === "PATCH" && path.includes("/pulls/")) ||
+    (path === "/graphql" &&
+      /markPullRequestReadyForReview|convertPullRequestToDraft/.test(String(init?.body)))
+  )
+    pullMutations.push(`${method} ${path} ${String(init?.body)}`);
 
   if (path.endsWith("/installation")) return Response.json({ id: 7 });
 
@@ -676,6 +685,7 @@ beforeEach(async () => {
   github.reviews = [];
   github.comments = [];
   github.resolved = [];
+  pullMutations = [];
   pushAfterResolutions = undefined;
   verdicts = [];
   reviewWrites = [];
@@ -1021,6 +1031,46 @@ it("holds an automatic review's GitHub writes to the pull request and head it wa
   ]);
   expect(github.reviews.filter((review) => review.number === 99)).toEqual([]);
 }, 60_000);
+
+it.each(["owner", "session"] as const)(
+  "blocks all three PR mutations in an automatic review hosted in %s before any GitHub write",
+  async (hosting) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { github: hosting === "session" });
+
+    const number = github.number;
+    const sha = "a".repeat(40);
+    github.heads[String(number)] = sha;
+    reviewWrites = [
+      { action: "mark_pull_request_ready", repository, number },
+      { action: "convert_pull_request_to_draft", repository, number },
+      { action: "close_pull_request", repository, number, comment: "Superseded" },
+    ];
+
+    expect(await pullRequestHook("opened", number, sha)).toBe(202);
+    await expect.poll(() => writeResults, { timeout: 20_000 }).toHaveLength(3);
+    expect(writeResults.map((result) => JSON.parse(result))).toEqual(
+      reviewWrites.map(() => expect.objectContaining({ ok: false, code: "read_only" })),
+    );
+    expect(pullMutations).toEqual([]);
+    expect(github.comments).toEqual([]);
+
+    const [run] = await reviewRuns();
+    const publicId = run?.sessionId;
+
+    if (!publicId) throw new Error("the review's session was not recorded");
+
+    const home = await runInDurableObject(owner, (_, state) =>
+      state.storage.get(`home:${publicId}`),
+    );
+
+    expect(home).toBe(hosting === "owner" ? undefined : sessionObjectNameOf(publicId));
+
+    if (hosting === "owner")
+      await expect.poll(() => occurrences(owner, publicId, "read_only")).toBe(3);
+  },
+  60_000,
+);
 
 it("lets an automatic review resolve its own threads on its pull request, and nothing else", async () => {
   github.number = 26;
