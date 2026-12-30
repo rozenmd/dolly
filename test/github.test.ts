@@ -3315,6 +3315,8 @@ const movedHead = "e".repeat(40);
 
 type DraftGitHubOptions = {
   draft?: boolean;
+  lifecycle?: "open" | "closed" | "merged";
+  appInstalled?: boolean;
   checks?: { name: string; status: string; conclusion: string | null }[];
   statuses?: { context: string; state: string }[];
   mergeable?: boolean | null;
@@ -3339,6 +3341,7 @@ type DraftGitHubOptions = {
 function draftGitHub(options: DraftGitHubOptions = {}) {
   const state = {
     draft: options.draft ?? true,
+    lifecycle: options.lifecycle ?? "open",
     head: draftHead,
     checks: options.checks ?? [{ name: "verify", status: "completed", conclusion: "success" }],
     statuses: options.statuses ?? [],
@@ -3357,6 +3360,7 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
     draft?: boolean;
   }> = [];
 
+  const comments: string[] = [];
   const mutations: Array<{ operation: string; pull: unknown }> = [];
 
   const graphqlMergeable = new Map<boolean | null, string>([
@@ -3369,7 +3373,10 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
     const { pathname } = new URL(String(input));
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
 
-    if (pathname.endsWith("/installation")) return Response.json({ id: 7 });
+    if (pathname.endsWith("/installation"))
+      return options.appInstalled === false
+        ? Response.json({ message: "Not Found" }, { status: 404 })
+        : Response.json({ id: 7 });
 
     if (pathname.endsWith("/access_tokens"))
       return Response.json({
@@ -3406,7 +3413,20 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
       return Response.json({ number: 8, html_url: `https://github.com/${repository}/pull/8` });
     }
 
+    if (pathname === `/repos/${repository}/issues/8/comments` && init?.method === "POST") {
+      comments.push(body.body);
+      mutations.push({ operation: "comment", pull: 8 });
+
+      return Response.json({ id: 99 }, { status: 201 });
+    }
+
     if (pathname === `/repos/${repository}/pulls/8`) {
+      if (init?.method === "PATCH") {
+        expect(body).toEqual({ state: "closed" });
+        mutations.push({ operation: "close", pull: 8 });
+        state.lifecycle = "closed";
+      }
+
       const node = options.mutationError === "no node" ? {} : { node_id: "PR_node_8" };
 
       return Response.json({
@@ -3415,9 +3435,9 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
         html_url: `https://github.com/${repository}/pull/8`,
         title: "Fix",
         body: "Details",
-        state: "open",
+        state: state.lifecycle === "merged" ? "closed" : state.lifecycle,
         draft: state.draft,
-        merged: false,
+        merged: state.lifecycle === "merged",
         mergeable: state.mergeable,
         mergeable_state: state.mergeableState,
         user: { login: "dolly-test[bot]" },
@@ -3519,7 +3539,7 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
     throw new Error(`Unexpected GitHub request ${init?.method} ${pathname}`);
   });
 
-  return { fetch, creates, mutations, state, checkPages };
+  return { fetch, creates, comments, mutations, state, checkPages };
 }
 
 const dollyBot = { login: "dolly-test", __typename: "Bot" };
@@ -3700,11 +3720,11 @@ it("rejects empty and oversized closing comments at the GitHub execute boundary"
   }
 });
 
-it("refuses to close a pull request or comment without session ownership authority", async () => {
+it("lets a sibling or an unrelated session close and comment without changing the opener", async () => {
   await connect();
   const fake = draftGitHub();
 
-  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const harness = agent["harness"];
 
     const parent = await harness.createConversation(
@@ -3735,26 +3755,37 @@ it("refuses to close a pull request or comment without session ownership authori
       ok: true,
     });
 
-    fake.fetch.mockClear();
+    const key = `pr-owner:${repository}#8`;
+    expect(await state.storage.get(key)).toBe(opener.id);
     const operation = { ...closePull, comment: closeComment };
 
-    for (const session of [sibling, unrelated])
+    for (const session of [sibling, unrelated]) {
+      fake.state.lifecycle = "open";
       expect(await agent["githubForSession"](session.id, { operation })).toMatchObject({
-        ok: false,
-        code: "not_pull_owner",
-        message: expect.stringContaining("may close it"),
+        ok: true,
+        result: { number: 8 },
       });
+      expect(fake.state.lifecycle).toBe("closed");
+      expect(await state.storage.get(key)).toBe(opener.id);
+    }
 
-    expect(
-      await agent["githubForSession"](opener.id, { operation: { ...operation, number: 9 } }),
-    ).toMatchObject({
-      ok: false,
-      code: "not_pull_owner",
-      message: expect.stringContaining("no ownership record"),
+    await state.storage.delete(key);
+    fake.state.lifecycle = "open";
+    expect(await agent["githubForSession"](opener.id, { operation })).toMatchObject({
+      ok: true,
+      result: { number: 8 },
     });
-
-    expect(fake.fetch).not.toHaveBeenCalled();
+    expect(fake.state.lifecycle).toBe("closed");
+    expect(await state.storage.get(key)).toBeUndefined();
   });
+
+  expect(fake.comments).toEqual([closeComment, closeComment, closeComment]);
+  expect(fake.mutations).toEqual(
+    Array.from({ length: 3 }, () => [
+      { operation: "comment", pull: 8 },
+      { operation: "close", pull: 8 },
+    ]).flat(),
+  );
 });
 
 it("refuses a closing comment that names a private repository before writing publicly", async () => {
@@ -3811,7 +3842,7 @@ it("refuses a public closing comment when redaction exposes a private repository
             comment: `Superseded in example/secret-app${secret}.`,
           },
         },
-        { caller: session.id, secrets: [secret] },
+        { secrets: [secret] },
       ),
     ).toMatchObject({ ok: false, code: "names_private_repository" });
   });
@@ -3912,7 +3943,7 @@ it("opens a normal pull request, with a note, where GitHub has no drafts", async
   ]);
 });
 
-it("marks a pull request ready only when its head is verified", async () => {
+it("lets an unrelated session mark ready only when the head is verified", async () => {
   await connect();
 
   const refused: Array<[DraftGitHubOptions, string]> = [
@@ -3953,8 +3984,6 @@ it("marks a pull request ready only when its head is verified", async () => {
         BACKGROUND_CONTEXT,
       );
 
-      await agent["githubForSession"](conversation.id, { operation: openDraft });
-
       return agent["githubForSession"](conversation.id, { operation: markReady });
     });
 
@@ -3991,8 +4020,6 @@ it("marks a pull request ready only when its head is verified", async () => {
       { ownership: { kind: "ownerless" } },
       BACKGROUND_CONTEXT,
     );
-
-    await agent["githubForSession"](conversation.id, { operation: openDraft });
 
     const ready = await agent["githubForSession"](conversation.id, { operation: markReady });
 
@@ -4177,8 +4204,6 @@ it("refuses to mark ready when a push lands between its reads and the mutation",
       BACKGROUND_CONTEXT,
     );
 
-    await agent["githubForSession"](conversation.id, { operation: openDraft });
-
     return agent["githubForSession"](conversation.id, { operation: markReady });
   });
 
@@ -4296,11 +4321,11 @@ it("converts a pull request back to a draft, once", async () => {
   expect(fake.mutations).toEqual([{ operation: "convertPullRequestToDraft", pull: "PR_node_8" }]);
 });
 
-it("lets only the session that opened a pull request, its parent and the chief change its draft state", async () => {
+it("lets writable sessions change draft state without regard to who opened the pull request", async () => {
   await connect();
   const fake = draftGitHub({ draft: true });
 
-  const outcome = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const harness = agent["harness"];
 
     const parent = await harness.createConversation(
@@ -4340,60 +4365,138 @@ it("lets only the session that opened a pull request, its parent and the chief c
       operation: typeof markReady | typeof backToDraft,
     ) => agent["githubForSession"](session, { operation });
 
-    const opener = await call(child.id, markReady);
-    const byParent = await call(parent.id, backToDraft);
-    const byChief = await call(chief.id, markReady);
-    const byUnrelated = await call(unrelated.id, backToDraft);
+    const key = `pr-owner:${repository}#8`;
+    expect(await state.storage.get(key)).toBe(child.id);
+
+    for (const [session, operation, draft] of [
+      [child.id, markReady, false],
+      [parent.id, backToDraft, true],
+      [chief.id, markReady, false],
+      [unrelated.id, backToDraft, true],
+      [unrelated.id, markReady, false],
+    ] as const) {
+      expect(await call(session, operation)).toMatchObject({ ok: true, result: { draft } });
+      expect(fake.state.draft).toBe(draft);
+      expect(await state.storage.get(key)).toBe(child.id);
+    }
 
     await state.storage.put("chief:session", { session: "chief" });
+    expect(await call(chief.id, backToDraft)).toMatchObject({ ok: true, result: { draft: true } });
+    expect(fake.state.draft).toBe(true);
 
-    const byConversationlessChief = await call(chief.id, backToDraft);
-
-    const noSession = await (await execute(markReady)).json();
-
-    await state.storage.delete(`pr-owner:${repository}#8`);
-
-    return {
-      opener,
-      byParent,
-      byChief,
-      byConversationlessChief,
-      byUnrelated,
-      noSession,
-      noOpener: await call(child.id, markReady),
-    };
+    await state.storage.delete(key);
+    expect(await call(child.id, markReady)).toMatchObject({ ok: true, result: { draft: false } });
+    expect(fake.state.draft).toBe(false);
+    expect(await call(unrelated.id, backToDraft)).toMatchObject({
+      ok: true,
+      result: { draft: true },
+    });
+    expect(fake.state.draft).toBe(true);
+    expect(await state.storage.get(key)).toBeUndefined();
   });
 
-  expect(outcome.opener).toMatchObject({ ok: true, result: { draft: false } });
-  expect(outcome.byParent).toMatchObject({ ok: true, result: { draft: true } });
-  expect(outcome.byChief).toMatchObject({ ok: true, result: { draft: false } });
-  expect(outcome.byConversationlessChief).toMatchObject({
-    ok: false,
-    code: "not_pull_owner",
-    message: expect.stringContaining(
-      "Only the session that opened example/project#8, its parent session or the chief of staff may change whether it is a draft; this session is none of those.",
-    ),
-  });
-  expect(outcome.byUnrelated).toMatchObject({
-    ok: false,
-    code: "not_pull_owner",
-    message: expect.stringContaining(
-      "Only the session that opened example/project#8, its parent session or the chief of staff may change whether it is a draft; this session is none of those.",
-    ),
-  });
-  expect(outcome.noOpener).toMatchObject({
-    ok: false,
-    code: "not_pull_owner",
-    message: expect.stringContaining("Dolly has no ownership record for example/project#8"),
-  });
-  expect(outcome.noSession).toMatchObject({
-    ok: false,
-    code: "not_pull_owner",
-    message: expect.stringContaining("This request didn't come from a session."),
-  });
-
-  expect(fake.mutations).toHaveLength(3);
+  expect(fake.mutations).toEqual(
+    Array.from({ length: 4 }, () => [
+      { operation: "markPullRequestReadyForReview", pull: "PR_node_8" },
+      { operation: "convertPullRequestToDraft", pull: "PR_node_8" },
+    ]).flat(),
+  );
 });
+
+it("lets authenticated GitHub execute change an unrecorded pull request but refuses unsigned calls", async () => {
+  await connect();
+  const fake = draftGitHub();
+
+  for (const operation of [markReady, backToDraft, closePull]) {
+    const unsigned = await SELF.fetch("https://worker/api/integrations/github/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ operation }),
+    });
+
+    expect(unsigned.status).toBe(401);
+  }
+
+  expect(fake.fetch).not.toHaveBeenCalled();
+
+  fake.state.checks = [];
+  expect(await (await execute(markReady)).json()).toMatchObject({ ok: false, code: "not_ready" });
+  expect(fake.mutations).toEqual([]);
+  expect(fake.state.draft).toBe(true);
+  fake.state.checks = [{ name: "verify", status: "completed", conclusion: "success" }];
+
+  expect(await (await execute(markReady)).json()).toMatchObject({
+    ok: true,
+    result: { draft: false },
+  });
+  expect(fake.state.draft).toBe(false);
+  expect(await (await execute(backToDraft)).json()).toMatchObject({
+    ok: true,
+    result: { draft: true },
+  });
+  expect(fake.state.draft).toBe(true);
+  expect(await (await execute(closePull)).json()).toMatchObject({
+    ok: true,
+    result: { number: 8 },
+  });
+  expect(fake.state.lifecycle).toBe("closed");
+  expect(fake.mutations).toEqual([
+    { operation: "markPullRequestReadyForReview", pull: "PR_node_8" },
+    { operation: "convertPullRequestToDraft", pull: "PR_node_8" },
+    { operation: "close", pull: 8 },
+  ]);
+});
+
+it.each(["closed", "merged"] as const)("does not mutate a %s pull request", async (lifecycle) => {
+  await connect();
+  const fake = draftGitHub({ lifecycle });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const caller = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    for (const operation of [markReady, backToDraft, { ...closePull, comment: closeComment }])
+      expect(await agent["githubForSession"](caller.id, { operation })).toMatchObject({
+        ok: false,
+        code: "pull_request_not_open",
+        message: expect.stringContaining(`is ${lifecycle}`),
+      });
+  });
+
+  expect(fake.state.lifecycle).toBe(lifecycle);
+  expect(fake.mutations).toEqual([]);
+});
+
+it.each(["allowed account", "App installation"])(
+  "requires an %s to mutate an unrelated pull request",
+  async (missing) => {
+    await connect();
+
+    if (missing === "allowed account") await setAccounts([]);
+    const fake = draftGitHub({ appInstalled: missing !== "App installation" });
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      const caller = await agent["harness"].createConversation(
+        { ownership: { kind: "ownerless" } },
+        BACKGROUND_CONTEXT,
+      );
+
+      for (const operation of [markReady, backToDraft, { ...closePull, comment: closeComment }])
+        expect(await agent["githubForSession"](caller.id, { operation })).toMatchObject({
+          ok: false,
+          message:
+            missing === "allowed account"
+              ? expect.stringContaining("GitHub repository owner is not allowed")
+              : expect.stringMatching(/installation|not found/i),
+        });
+    });
+
+    expect(fake.mutations).toEqual([]);
+    expect(fake.state).toMatchObject({ draft: true, lifecycle: "open" });
+  },
+);
 
 it("publishes selected screenshots to public R2 and returns markdown without commenting", async () => {
   await connect();

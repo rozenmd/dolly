@@ -17,7 +17,6 @@ import { remoteParentKey } from "../src/session-facts";
 import { Agent } from "../src/agent";
 import { Children } from "../src/coordination";
 import { AgentDoc } from "@earendil-works/pi-durable";
-import { pullOwnerKey } from "../src/github";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { headers, signIn } from "./session";
 import { expectInstructionLayers } from "./instruction-layers";
@@ -1563,67 +1562,6 @@ it("keeps ask_owner for the chief's workers, and takes it from every other sessi
   expect(rows.get(delegated)?.workspaceId).toBeDefined();
   expect(rows.get(delegated)?.workspaceId).not.toBe(rows.get(chief!.session)?.workspaceId);
 }, 90_000);
-
-it("grants the chief in its own object the draft authority for either kind of opener, and nothing to another session object", async () => {
-  await owner().setSessionObjects(false, undefined, { chief: true, web: true });
-
-  const chief = await ensureChief();
-  const web = await owner().createWebSession({ model: "gpt-6-luna" });
-
-  if ("error" in web) throw new Error(web.error);
-
-  const claim = (value?: string | number) =>
-    runInDurableObject(owner(), async (_, state) =>
-      value === undefined
-        ? state.storage.delete(pullOwnerKey("octo/app", 7))
-        : state.storage.put(pullOwnerKey("octo/app", 7), value),
-    );
-
-  const count = async (id: string) => {
-    const ops = await countStorage();
-    const granted = await owner().ownerPullAuthority(id, "octo/app", 7);
-    // eslint-disable-next-line no-console
-
-    return { granted, counted: counted(ops) };
-  };
-
-  await claim("some-other-session");
-
-  expect(await count(chief!.session)).toEqual({
-    granted: true,
-    counted: { get: 1, put: 0, list: 0, delete: 0 },
-  });
-  expect(await count(web.publicId)).toEqual({
-    granted: false,
-    counted: { get: 2, put: 0, list: 0, delete: 0 },
-  });
-
-  await claim(4242);
-
-  expect(await count(chief!.session)).toEqual({
-    granted: true,
-    counted: { get: 1, put: 0, list: 0, delete: 0 },
-  });
-  expect(await count(web.publicId)).toEqual({
-    granted: false,
-    counted: { get: 1, put: 0, list: 0, delete: 0 },
-  });
-
-  await claim();
-
-  expect(await count(chief!.session)).toEqual({
-    granted: null,
-    counted: { get: 1, put: 0, list: 0, delete: 0 },
-  });
-
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put(pullOwnerKey("octo/app", 7), { invalid: true }),
-  );
-  expect(await count(chief!.session)).toEqual({
-    granted: undefined,
-    counted: { get: 1, put: 0, list: 0, delete: 0 },
-  });
-}, 60_000);
 
 it("creates nothing beside a record an older owner wrote, and nothing when a session object drops the flag", async () => {
   await switchChiefOn();

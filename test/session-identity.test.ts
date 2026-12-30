@@ -50,8 +50,6 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "ownerRowOrigin", seam: "rowOrigin", caller: { at: "argument", index: 0 } },
   { rpc: "ownerRowPull", seam: "rowPull", caller: { at: "argument", index: 0 } },
 
-  { rpc: "ownerPullAuthority", caller: { at: "argument", index: 0 } },
-
   { rpc: "ownerSlackReply", caller: { at: "argument", index: 0 }, slackOnly: true },
   { rpc: "ownerSlackWorking", caller: { at: "argument", index: 0 }, slackOnly: true },
   { rpc: "ownerSlackPrepare", caller: { at: "argument", index: 0 }, slackOnly: true },
@@ -596,7 +594,6 @@ function watch() {
     ownerMcpRefresh: vi.spyOn(Agent.prototype, "ownerMcpRefresh"),
     ownerRowOrigin: vi.spyOn(Agent.prototype, "ownerRowOrigin"),
     ownerRowPull: vi.spyOn(Agent.prototype, "ownerRowPull"),
-    ownerPullAuthority: vi.spyOn(Agent.prototype, "ownerPullAuthority"),
     ownsChild: vi.spyOn(Agent.prototype, "ownsChild"),
     recordsChild: vi.spyOn(Agent.prototype, "recordsChild"),
     deliverFrom: vi.spyOn(Agent.prototype, "deliverFrom"),

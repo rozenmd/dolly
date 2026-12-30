@@ -86,6 +86,15 @@ const missingNodeIds = new Set<number>();
 const pullNode = (number: number) => `PR_node_${number}`;
 
 const foreign = new Set<number>();
+const closed = new Set<number>();
+
+const pullMutations = () =>
+  sent.filter(
+    ({ method, path, body }) =>
+      (method === "PATCH" && path.includes("/pulls/")) ||
+      (method === "POST" && path.includes("/comments")) ||
+      (path === "/graphql" && /\bmutation\b/.test(body)),
+  );
 
 function fakeGitHub(url: URL, init: RequestInit | undefined) {
   const path = url.pathname;
@@ -146,6 +155,11 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
     if (!refs.has(number) && number !== pull.number)
       return new Response("Not Found", { status: 404 });
 
+    if (method === "PATCH") {
+      expect(JSON.parse(body)).toEqual({ state: "closed" });
+      closed.add(number);
+    }
+
     return Response.json({
       number,
       ...(!missingNodeIds.has(number) && {
@@ -154,7 +168,7 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       html_url: `https://github.com/${repository}/pull/${number}`,
       title: "Change",
       body: "Details",
-      state: "open",
+      state: closed.has(number) ? "closed" : "open",
       draft: pull.draft,
       merged: pull.merged,
       mergeable: true,
@@ -196,7 +210,18 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
 
   if (path === `/repos/${repository}/actions/runs/99/jobs`) return Response.json({ jobs: [] });
 
+  if (path === `/repos/${repository}/issues/${pull.number}/comments` && method === "POST")
+    return Response.json({ id: 99 }, { status: 201 });
+
   if (path === "/graphql") {
+    if (body.includes("convertPullRequestToDraft")) {
+      pull.draft = true;
+
+      return Response.json({
+        data: { convertPullRequestToDraft: { pullRequest: { isDraft: true } } },
+      });
+    }
+
     if (body.includes("markPullRequestReadyForReview")) {
       pull.draft = false;
 
@@ -470,6 +495,7 @@ beforeEach(async () => {
   replacement.clear();
   missingNodeIds.clear();
   foreign.clear();
+  closed.clear();
   conclusion = "success";
   checksPending = false;
   pull.number = 8;
@@ -1303,7 +1329,7 @@ it("escalates a stuck draft from the remote worker to its parent, in owner", asy
   expect(watch?.watches[`${repository}#${pull.number}`]).toMatchObject({ stage: "parent" });
 }, 60_000);
 
-it("lets the parent session in owner mark the draft ready, and nobody else", async () => {
+it("lets a stranger and the parent in owner mark a remote opener’s draft ready", async () => {
   const { parent, publicId } = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
@@ -1326,17 +1352,19 @@ it("lets the parent session in owner mark the draft ready, and nobody else", asy
       }),
     );
 
-  expect(await markReady(strangerConversation)).toMatchObject({
-    ok: false,
-    code: "not_pull_owner",
-  });
-  expect(sent.filter((request) => request.path === "/graphql")).toEqual([]);
-
-  expect(await markReady(parentConversation)).toMatchObject({
-    ok: true,
-    result: { draft: false, number: pull.number },
-  });
-  expect(sent.some((request) => request.body.includes("markPullRequestReadyForReview"))).toBe(true);
+  for (const caller of [strangerConversation, parentConversation]) {
+    sent = [];
+    pull.draft = true;
+    expect(await markReady(caller)).toMatchObject({
+      ok: true,
+      result: { draft: false, number: pull.number },
+    });
+    expect(pull.draft).toBe(false);
+    expect(pullMutations()).toEqual([
+      expect.objectContaining({ body: expect.stringContaining("markPullRequestReadyForReview") }),
+    ]);
+    expect(await ownerStored(prOwnerKey())).toBe(publicId);
+  }
 }, 60_000);
 
 it("leaves every path a session in owner unchanged", async () => {
@@ -1690,7 +1718,7 @@ it("moves the parent rung to the owner without delivering to an archived or read
   ).toBe(0);
 }, 120_000);
 
-it("grants draft authority to an opener and its one-hop parent, and to nobody else", async () => {
+it("lets remote sessions mutate pull requests with or without a recorded opener", async () => {
   const worker = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(worker.publicId);
@@ -1716,104 +1744,91 @@ it("grants draft authority to an opener and its one-hop parent, and to nobody el
     .poll(() => ownerStored(`pr-owner:${repository}#${strangerNumber}`), { timeout: 20_000 })
     .toBe(stranger.publicId);
 
-  const conversationOf = (stub: DurableObjectStub<Agent>) =>
-    runInDurableObject(stub, (agent) => agent["adopted"]?.conversation);
-
-  const mark = async (stub: DurableObjectStub<Agent>, target: number) => {
-    const conversation = await conversationOf(stub);
+  const act = async (
+    stub: DurableObjectStub<Agent>,
+    action: "mark_pull_request_ready" | "convert_pull_request_to_draft" | "close_pull_request",
+    target: number,
+  ) => {
+    const conversation = await runInDurableObject(stub, (agent) => agent["adopted"]?.conversation);
 
     if (conversation === undefined) throw new Error("the session object adopted no conversation");
 
     return runInDurableObject(stub, (agent) =>
       agent["githubForSession"](conversation, {
-        operation: { action: "mark_pull_request_ready", repository, number: target },
+        operation: { action, repository, number: target },
       }),
     );
   };
 
-  const authority = vi.spyOn(Agent.prototype, "ownerPullAuthority");
+  const mark = async (caller: DurableObjectStub<Agent>, target: number) => {
+    pull.draft = true;
+    sent = [];
+    expect(await act(caller, "mark_pull_request_ready", target)).toMatchObject({
+      ok: true,
+      result: { number: target, draft: false },
+    });
+    expect(pull.draft).toBe(false);
+    expect(pullMutations()).toEqual([
+      expect.objectContaining({ body: expect.stringContaining(pullNode(target)) }),
+    ]);
+  };
 
-  expect(await mark(grand.stub, number)).toMatchObject({
-    ok: true,
-    result: { number, draft: false },
-  });
-  expect(authority).not.toHaveBeenCalled();
+  await mark(grand.stub, number);
+  await mark(worker.stub, number);
 
-  pull.draft = true;
-
-  expect(await mark(worker.stub, number)).toMatchObject({
-    ok: true,
-    result: { number, draft: false },
-  });
-  expect(authority).toHaveBeenCalledTimes(1);
-
-  pull.draft = true;
-
-  const localParent = await runInDurableObject(owner(), (_, state) =>
-    state.storage.get<number>(`session:${worker.parent}`),
+  const ancestor = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<ConversationId>(`session:${worker.parent}`),
   );
 
-  if (localParent === undefined) throw new Error("the local parent has no conversation");
+  if (ancestor === undefined) throw new Error("the local ancestor has no conversation");
 
+  pull.draft = true;
+  sent = [];
   expect(
     await runInDurableObject(owner(), (agent) =>
-      // SAFETY: the id is read from `owner`'s own `session:` alias, which maps to a conversation.
-      agent["githubForSession"](localParent as ConversationId, {
+      agent["githubForSession"](ancestor, {
         operation: { action: "mark_pull_request_ready", repository, number },
       }),
     ),
-  ).toMatchObject({ ok: false, code: "not_pull_owner" });
-  expect(authority).toHaveBeenCalledTimes(1);
+  ).toMatchObject({ ok: true, result: { number, draft: false } });
+  expect(pull.draft).toBe(false);
+  expect(pullMutations()).toHaveLength(1);
 
-  expect(await mark(sibling.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
-  expect(authority).toHaveBeenCalledTimes(2);
-  expect(await mark(stranger.stub, number)).toMatchObject({
-    ok: false,
-    code: "not_pull_owner",
-    message: expect.stringContaining("Only the session that opened"),
-  });
-  expect(authority).toHaveBeenCalledTimes(3);
+  await mark(sibling.stub, number);
+  await mark(stranger.stub, number);
 
-  expect(await mark(worker.stub, 999)).toMatchObject({
-    ok: false,
-    code: "not_pull_owner",
-    message: expect.stringContaining("Dolly has no ownership record"),
-  });
-  expect(authority).toHaveBeenCalledTimes(4);
+  const unrecorded = 999;
+  refs.set(unrecorded, "feature/external");
+  foreign.add(unrecorded);
+  await mark(worker.stub, unrecorded);
 
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.delete(`pr-owner:${repository}#${number}`),
-  );
+  const key = (target: number) => `pr-owner:${repository}#${target}`;
 
-  expect(await mark(worker.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
-  expect(authority).toHaveBeenCalledTimes(5);
+  for (const [caller, target, opener] of [
+    [stranger.stub, number, grand.publicId],
+    [worker.stub, unrecorded, undefined],
+  ] as const) {
+    pull.draft = false;
+    sent = [];
+    expect(await ownerStored(key(target))).toBe(opener);
+    expect(await act(caller, "convert_pull_request_to_draft", target)).toMatchObject({
+      ok: true,
+      result: { number: target, draft: true },
+    });
+    expect(pull.draft).toBe(true);
+    expect(await ownerStored(key(target))).toBe(opener);
 
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put(`pr-owner:${repository}#${number}`, grand.publicId),
-  );
-
-  const home = `home:${worker.publicId}`;
-  const recordedHome = await ownerStored(home);
-
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put(home, sessionObjectNameOf(sibling.publicId)),
-  );
-
-  expect(await mark(worker.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
-  expect(authority).toHaveBeenCalledTimes(6);
-
-  await runInDurableObject(owner(), (_, state) => state.storage.put(home, recordedHome));
-
-  const realAuthority = Agent.prototype.ownerPullAuthority;
-
-  Agent.prototype.ownerPullAuthority = async () => {
-    throw new Error("The RPC method does not exist");
-  };
-
-  expect(await mark(worker.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
-  expect(pull.draft).toBe(true);
-
-  Agent.prototype.ownerPullAuthority = realAuthority;
+    expect(await act(caller, "close_pull_request", target)).toMatchObject({
+      ok: true,
+      result: { number: target },
+    });
+    expect(closed.has(target)).toBe(true);
+    expect(await ownerStored(key(target))).toBe(opener);
+    expect(pullMutations()).toEqual([
+      expect.objectContaining({ body: expect.stringContaining("convertPullRequestToDraft") }),
+      { method: "PATCH", path: `/repos/${repository}/pulls/${target}`, body: '{"state":"closed"}' },
+    ]);
+  }
 }, 120_000);
 
 it("reconciles acknowledged facts when a retried PR claim succeeds despite a failed reverse refresh", async () => {
