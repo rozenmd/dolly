@@ -1213,7 +1213,8 @@ it("a review that is still joining announces nothing and wakes nobody until it h
   expect(prompts.filter((body) => body.includes(shaC))).toEqual([]);
   expect(posted).toEqual([]);
 
-  state.hold = undefined;
+  state.advanceAfterPost = shaC;
+  state.hold = shaC;
 
   await expect
     .poll(
@@ -1232,9 +1233,9 @@ it("a review that is still joining announces nothing and wakes nobody until it h
 
   expect(endsForB).toHaveLength(1);
 
-  state.head = shaC;
-
   await expect.poll(() => deliveryTask(c, third), { timeout: 10_000 }).not.toBe(cTask);
+
+  state.hold = undefined;
 
   await expect
     .poll(
