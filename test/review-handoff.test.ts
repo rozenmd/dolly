@@ -2749,26 +2749,44 @@ it("adds no storage operation or object RPC to a hand-off for a session owner ho
 }, 60_000);
 
 it("keeps today's retry when a session object's refusal has no permanent flag", async () => {
-  await remoteOpener();
-
+  const { publicId } = await remoteOpener();
   const attempts: string[] = [];
 
-  await runInDurableObject(env.AGENT.getByName("owner"), (agent) => {
-    agent["deliverToRemote"] = async (_, message) => {
+  const spy = await runInDurableObject(env.AGENT.getByName("owner"), (agent) => {
+    const prototype: { deliverToRemote: Agent["deliverToRemote"] } = Object.getPrototypeOf(agent);
+    const original = prototype.deliverToRemote;
+
+    return vi.spyOn(prototype, "deliverToRemote").mockImplementation(function (
+      this: Agent,
+      id,
+      message,
+      ...rest
+    ) {
+      if (
+        this["role"] !== "owner" ||
+        id !== publicId ||
+        !message.content.startsWith(`[Review handoff] This session's PR ${repository}#8 `)
+      )
+        return original.call(this, id, message, ...rest);
+
       attempts.push(message.requestId);
 
-      return { ok: false, error: "automation is not accepted" };
-    };
+      return Promise.resolve({ ok: false, error: "automation is not accepted" });
+    });
   });
 
-  verdicts.push("Broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1");
-  expect(await pullRequestHook("opened", 8, "a".repeat(40))).toBe(202);
+  try {
+    verdicts.push("Broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1");
+    expect(await pullRequestHook("opened", 8, "a".repeat(40))).toBe(202);
 
-  await expect.poll(() => attempts, { timeout: 15_000 }).toHaveLength(1);
-  await expect.poll(() => attempts, { timeout: 20_000 }).toHaveLength(2);
-  expect(new Set(attempts).size).toBe(1);
-  expect(github.comments).toEqual([]);
-  expect((await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced).toBeUndefined();
+    await expect.poll(() => attempts, { timeout: 15_000 }).toHaveLength(1);
+    await expect.poll(() => attempts, { timeout: 20_000 }).toHaveLength(2);
+    expect(new Set(attempts).size).toBe(1);
+    expect(github.comments).toEqual([]);
+    expect((await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced).toBeUndefined();
+  } finally {
+    spy.mockRestore();
+  }
 }, 60_000);
 
 it("runs the PR-review automation when its stored model is still Opus 5.5", async () => {
