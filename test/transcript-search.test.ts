@@ -430,41 +430,36 @@ it("labels private hits and restates the public-write rule in a public repositor
   expect(plain).not.toHaveProperty("privateHits");
 });
 
-it("withholds search from GitHub and Slack threads but lets automatic reviews search", async () => {
+it("withholds search from GitHub and Slack threads", async () => {
   model([
     answer("Ocelot notes saved"),
     dolly(() => ({ action: "search_sessions", query: "ocelot" })),
     answer("Denied"),
     dolly(() => ({ action: "search_sessions", query: "ocelot" })),
     answer("Denied too"),
-    dolly(() => ({ action: "search_sessions", query: "ocelot" })),
-    dolly(() => ({ action: "read_session", session: notes })),
-    answer("Reviewed"),
   ]);
 
   const notes = await session();
   await run(notes, "Save the ocelot notes", "Ocelot notes saved");
 
-  const [github, slack, review] = [await session(), await session(), await session()];
+  const [github, slack] = [await session(), await session()];
 
   await runInDurableObject(agent(), async (instance, state) => {
     const id = async (session: string) =>
       (await state.storage.get<ConversationId>(`session:${session}`))!;
 
-    const [githubId, slackId, reviewId] = [await id(github), await id(slack), await id(review)];
+    const [githubId, slackId] = [await id(github), await id(slack)];
 
     await instance["harness"].commit(async (tx) => {
       const threads = (await tx.doc(GitHubThreads)).threads;
 
       threads["example-org/open-site#5"] = { id: githubId, events: {} };
-      threads["review:example-org/open-site#6@abcdef1234567"] = { id: reviewId, events: {} };
       (await tx.doc(SlackThreads)).threads["C1:1.0"] = { id: slackId, events: {} };
     }, BACKGROUND_CONTEXT);
   });
 
   await run(github, "Search for ocelot", "Denied");
   await run(slack, "Search for ocelot", "Denied too");
-  await run(review, "Review with ocelot context", "Reviewed");
 
   expect(await results(github)).toEqual([
     expect.objectContaining({ ok: false, error: expect.stringContaining("GitHub") }),
@@ -472,13 +467,6 @@ it("withholds search from GitHub and Slack threads but lets automatic reviews se
   expect(await results(slack)).toEqual([
     expect.objectContaining({ ok: false, error: expect.stringContaining("Slack") }),
   ]);
-
-  const [searched, read] = await results(review);
-
-  expect(hitsOf(searched)).toEqual(
-    expect.arrayContaining([expect.objectContaining({ session: notes })]),
-  );
-  expect(read).toMatchObject({ ok: true, session: { id: notes } });
 });
 
 it("reads windows of a transcript around, before and after an entry", async () => {

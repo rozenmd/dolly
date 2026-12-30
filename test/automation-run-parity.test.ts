@@ -291,7 +291,7 @@ const notReachable = (id: string) => `\`${id}\` is not a task this session spawn
 const unknownSession = (id: string) => `No task/session with id \`${id}\`.`;
 
 const SESSIONS_DENIED =
-  "Session history is only available to sessions started from the Dolly web app (and automatic pull request reviews), not to GitHub or Slack conversations, because their threads can be read by people other than the owner.";
+  "Session history is only available to sessions started from the Dolly web app and to ordinary automation runs. It is unavailable to GitHub or Slack conversations, including automatic pull request reviews.";
 
 beforeEach(async () => {
   await reset();
