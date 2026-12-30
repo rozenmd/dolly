@@ -352,16 +352,21 @@ it("uses an owner fallback saved as Opus 5.5 when its primary is disconnected", 
   await sentTo("Run the migrated owner fallback", opus);
 });
 
-const storedAgentModel = (id: string) =>
-  runInDurableObject(owner(), async (agent, state) => {
-    const conversation = await state.storage.get<ConversationId>(`session:${id}`);
+const storedAgentModel = (id: string, homed = false) =>
+  runInDurableObject(
+    homed ? env.AGENT.getByName(sessionObjectNameOf(id)) : owner(),
+    async (agent, state) => {
+      const conversation = homed
+        ? agent["adopted"]?.conversation
+        : await state.storage.get<ConversationId>(`session:${id}`);
 
-    if (!conversation) throw new Error("Missing saved session fixture conversation");
+      if (!conversation) throw new Error("Missing saved session fixture conversation");
 
-    const doc = await agent["harness"].snapshot(AgentDoc, conversation, BACKGROUND_CONTEXT);
+      const doc = await agent["harness"].snapshot(AgentDoc, conversation, BACKGROUND_CONTEXT);
 
-    return doc?.model?.modelId;
-  });
+      return doc?.model?.modelId;
+    },
+  );
 
 it("starts the next turn on 5.6 without rewriting the session's historical 5.5 answer", async () => {
   const { id } = await create("claude-sonnet-5-5");
@@ -754,11 +759,8 @@ it("reports Opus 5.6 for a saved 5.5 session in the dolly list_sessions tool", a
   await expect.poll(() => result?.sessions?.find((row) => row.id === id)?.model).toBe(opus);
 });
 
-it("runs a saved Opus 5.5 session on 5.6 without rewriting its stored model", async () => {
-  const { id } = await create("claude-sonnet-5-5");
-  await seedSession(id, { agentModel: oldOpus });
-
-  await runInDurableObject(owner(), (_, state) => {
+async function withAliasWriteBlocked(home: ReturnType<typeof owner>, work: () => Promise<void>) {
+  await runInDurableObject(home, (_, state) => {
     state.storage.sql.exec(`CREATE TRIGGER test_reject_alias_rewrite
       BEFORE INSERT ON document_revisions
       WHEN instr(NEW.content, 'claude-opus-5-6') > 0
@@ -767,6 +769,19 @@ it("runs a saved Opus 5.5 session on 5.6 without rewriting its stored model", as
   });
 
   try {
+    await work();
+  } finally {
+    await runInDurableObject(home, (_, state) =>
+      state.storage.sql.exec("DROP TRIGGER test_reject_alias_rewrite"),
+    );
+  }
+}
+
+it("runs a saved Opus 5.5 session on 5.6 without rewriting its stored model", async () => {
+  const { id } = await create("claude-sonnet-5-5");
+  await seedSession(id, { agentModel: oldOpus });
+
+  await withAliasWriteBlocked(owner(), async () => {
     await send(id, "Continue despite the Opus storage fault");
     await sentTo("Continue despite the Opus storage fault", opus);
     await expect
@@ -774,9 +789,61 @@ it("runs a saved Opus 5.5 session on 5.6 without rewriting its stored model", as
       .toContain("Claude finished");
 
     expect(await storedAgentModel(id)).toBe(oldOpus);
-  } finally {
-    await runInDurableObject(owner(), (_, state) =>
-      state.storage.sql.exec("DROP TRIGGER test_reject_alias_rewrite"),
+  });
+});
+
+it("resumes an unpinned worker on Opus 5.6 without rewriting its saved 5.5 model", async () => {
+  const parent = await create(luna);
+  await owner().setSessionObjects(true);
+
+  const settings = `/sessions/${parent.id}/settings`;
+  await checked(
+    await api(settings, "PUT", {
+      workerModel: opus,
+      workerThinkingLevel: "medium",
+      workerAutoFallback: true,
+    }),
+    200,
+  );
+
+  const child = await spawn(parent.id, "Start an unpinned Opus worker");
+  const home = env.AGENT.getByName(sessionObjectNameOf(child.id));
+  const path = `/sessions/${parent.id}/children/${child.id}`;
+
+  const replies = async () =>
+    (await transcript(child.id)).entries.filter(
+      (entry) =>
+        entry.kind === "pi.assistant" && JSON.stringify(entry.model).includes("Claude finished"),
+    ).length;
+
+  await expect.poll(replies).toBe(1);
+  await expect
+    .poll(async () => (await checked<{ state: string }>(await api(path), 200)).state)
+    .toBe("done");
+  await seedSession(child.id, { homed: true, agentModel: oldOpus });
+
+  const metadata = () =>
+    runInDurableObject(home, async (agent, state) => {
+      const conversation = agent["adopted"]?.conversation;
+
+      if (!conversation) throw new Error("Missing worker resume fixture conversation");
+
+      return state.storage.get<SessionMetadata>(`session-meta:${conversation}`);
+    });
+
+  expect(await metadata()).toMatchObject({ followsParentSettings: true, autoFallback: true });
+  await checked(await api(settings, "PUT", { workerAutoFallback: false }), 200);
+
+  await withAliasWriteBlocked(home, async () => {
+    const content = "Resume the unpinned Opus worker";
+    await checked(
+      await api(`${path}/messages`, "POST", { content, requestId: crypto.randomUUID() }),
+      202,
     );
-  }
+    await sentTo(content, opus);
+    await expect.poll(replies).toBe(2);
+
+    expect(await storedAgentModel(child.id, true)).toBe(oldOpus);
+    expect(await metadata()).toMatchObject({ followsParentSettings: true, autoFallback: false });
+  });
 });
