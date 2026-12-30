@@ -242,6 +242,24 @@ function readAttempt(error: Error): InstructionReadAttempt {
   };
 }
 
+function summarizeRead(
+  failures: unknown[],
+  attemptCount: number,
+  elapsedMs: number,
+): InstructionReadDiagnostics {
+  return {
+    attempts: failures.map((failure) => {
+      try {
+        return failure instanceof Error ? readAttempt(failure) : { name: "NonError" };
+      } catch {
+        return { name: "Other" };
+      }
+    }),
+    attemptCount,
+    elapsedMs,
+  };
+}
+
 class InstructionHeadReadError extends Error {
   constructor(
     readonly reason: HeadReadFailure,
@@ -318,26 +336,26 @@ async function revalidate(
         ? "storage_transient_exhausted"
         : "storage_read_error";
 
-    throw new InstructionHeadReadError(reason, {
-      attempts: failures.map((failure) => {
-        try {
-          return failure instanceof Error ? readAttempt(failure) : { name: "NonError" };
-        } catch {
-          return { name: "Other" };
-        }
-      }),
-      attemptCount: failures.length,
-      elapsedMs,
-    });
+    throw new InstructionHeadReadError(reason, summarizeRead(failures, failures.length, elapsedMs));
   });
 
-  if (loaded === null) return null;
+  let head: StoredHead;
 
-  if (loaded.text !== undefined) return { revision: parseRevision(loaded.text), etag: loaded.etag };
+  if (loaded === null) head = null;
+  else if (loaded.text !== undefined)
+    head = { revision: parseRevision(loaded.text), etag: loaded.etag };
+  else if (held && loaded.etag === held.etag) head = held;
+  else throw new Error("Instruction ETag changed without a body");
 
-  if (held && loaded.etag === held.etag) return held;
+  if (failures.length > 0) {
+    try {
+      const elapsedMs = performance.now() - began;
+      const storageRead = summarizeRead(failures, failures.length + 1, elapsedMs);
+      console.warn(JSON.stringify({ event: "instruction_read_recovered", storageRead }));
+    } catch {}
+  }
 
-  throw new Error("Instruction ETag changed without a body");
+  return head;
 }
 
 async function cachedHead(

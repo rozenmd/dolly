@@ -2,7 +2,7 @@ import { isNumber } from "effect/Predicate";
 
 const BUDGET_MS = 2_000;
 const ATTEMPTS = 3;
-const BACKOFF_MS = 100;
+const BACKOFF_MS = 400;
 
 export type StorageReadBudget = { deadline: number; signal: AbortSignal };
 
@@ -79,10 +79,12 @@ export async function retryStorageRead<A>(
       if (attempt >= ATTEMPTS || (error instanceof Error && error.name === "AbortError"))
         throw error;
 
-      const delay = BACKOFF_MS * 2 ** (attempt - 1) * (0.5 + Math.random());
+      const remaining = deadline - performance.now();
 
-      if (performance.now() + delay >= deadline) throw error;
+      if (remaining <= 0) throw error;
 
+      const backoff = BACKOFF_MS * 2 ** (attempt - 1) * (0.75 + 0.5 * Math.random());
+      const delay = Math.min(backoff, remaining / 2);
       let timer: ReturnType<typeof setTimeout> | undefined;
 
       try {
