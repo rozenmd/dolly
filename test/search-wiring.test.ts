@@ -215,14 +215,14 @@ async function search(request: SelfQueryRequest, caller: ConversationId, merged 
 const hitsOf = (answer: Answer) => answer.hits ?? [];
 
 const MEASURED_NOTHING_HOMED: Counts = {
-  get: 28,
-  list: 3,
-  statements: 100,
+  get: 20,
+  list: 2,
+  statements: 65,
   shardKey: 0,
   query: 0,
   parts: 0,
-  snapshot: 22,
-  commit: 11,
+  snapshot: 13,
+  commit: 6,
 };
 
 function hit(session: string, seq: number, snippet: string) {
