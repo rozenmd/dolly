@@ -649,6 +649,7 @@ import {
   type RowProjection,
 } from "./session-list-updates";
 import { SessionsFeed, type ActivityChange } from "./sessions-feed";
+import { maskCopiedRow } from "./copied-session-title";
 import {
   REVOKED_FRAME,
   SignInGuard,
@@ -3275,6 +3276,7 @@ export class Agent extends DurableObject<Env> {
       () => this.titleSecrets(),
       (ids) => this.publicSessionIds(ids),
       (ids) => this.ctx.waitUntil(this.rowsChanged("writer:running", ids)),
+      (id) => this.remoteFacts.cachedPresence(id) === true,
     );
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
@@ -4579,15 +4581,14 @@ export class Agent extends DurableObject<Env> {
 
     const row = origin.selfChief === true ? { ...built, title: await this.chiefName() } : built;
 
-    if (facts.pullClaimed !== true) return row;
+    const pull = facts.pullClaimed === true ? facts.row.pullRequest : undefined;
+    const cached = pull && (await this.ctx.storage.get<CachedPullSummary>(pullSummaryKey(pull)));
+    const secrets = await this.titleSecrets();
 
-    const pull = facts.row.pullRequest;
-
-    if (pull === undefined) return row;
-
-    const cached = await this.ctx.storage.get<CachedPullSummary>(pullSummaryKey(pull));
-
-    return remotePullRow(row, facts, cached, Date.now(), await this.titleSecrets()).row;
+    return maskCopiedRow(
+      pull ? remotePullRow(row, facts, cached, Date.now(), secrets).row : row,
+      secrets,
+    );
   }
 
   private async rowOrigin(publicId: string): Promise<RowOrigin> {
@@ -20477,7 +20478,7 @@ export class Agent extends DurableObject<Env> {
 
     this.ownerOnly();
 
-    const { sessions, mutated, mutationCause } = await this.buildSessions(
+    const { sessions, mutated, mutationCause, secrets } = await this.buildSessions(
       "all",
       undefined,
       false,
@@ -20486,7 +20487,7 @@ export class Agent extends DurableObject<Env> {
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
-    return sessions;
+    return this.servedCopiedRows(sessions, secrets);
   }
 
   async sessionRow(id: string) {
@@ -20502,7 +20503,7 @@ export class Agent extends DurableObject<Env> {
 
     const id = canonicalSessionId(raw);
 
-    const { sessions, mutated, mutationCause } = await this.buildSessions(
+    const { sessions, mutated, mutationCause, secrets } = await this.buildSessions(
       "all",
       id,
       false,
@@ -20511,7 +20512,11 @@ export class Agent extends DurableObject<Env> {
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
-    return sessions[0];
+    const row = sessions[0];
+
+    return row !== undefined && this.remoteFacts.cachedPresence(row.id) === true
+      ? maskCopiedRow(row, secrets)
+      : row;
   }
 
   private async buildOwnRow(raw: string): Promise<SavedSession | undefined> {
@@ -20634,7 +20639,7 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scopeOuter("route:sessions", async () => {
       const chief = await this.chiefRecord();
 
-      const { sessions } = await this.readSessions(
+      const { sessions, secrets } = await this.readSessions(
         "all",
         undefined,
         false,
@@ -20668,7 +20673,10 @@ export class Agent extends DurableObject<Env> {
           scope: kind === "chief" ? "chief" : `orchestrator:${publicId}`,
           kind,
           id: publicId,
-          title: row.title,
+          title:
+            this.remoteFacts.cachedPresence(row.id) === true
+              ? maskCopiedRow(row, secrets).title
+              : row.title,
           archived: row.archived === true,
           scopeKey,
         });
@@ -20721,9 +20729,9 @@ export class Agent extends DurableObject<Env> {
 
     const built = await this.buildSessions(scope, undefined, authoritative, diagnostics);
     const buildMs = performance.now() - started;
-    const { sessions, counts, mutated, mutationCause, expiresAt } = built;
+    const { sessions, counts, mutated, mutationCause, expiresAt, secrets } = built;
 
-    const body = JSON.stringify(sessions);
+    const original = JSON.stringify(sessions);
     const encodedAt = performance.now();
     this.invalidatePendingRows();
 
@@ -20735,12 +20743,18 @@ export class Agent extends DurableObject<Env> {
             versionAgeMs: Math.max(0, Date.now() - this.listGeneration.at),
           };
 
+    const body = () => {
+      const served = this.servedCopiedRows(sessions, secrets);
+
+      return served === sessions ? original : JSON.stringify(served);
+    };
+
     if (this.sessionsVersion !== version)
-      return { version, body, reason: "race", notModified: false, counts, bump: bump() };
+      return { version, body: body(), reason: "race", notModified: false, counts, bump: bump() };
 
     const filled = this.sessionsCache.get(scope);
     const baseline = filled?.version === version ? filled : undefined;
-    const proof = listProof(this.ctx.storage, scope, body, counts);
+    const proof = listProof(this.ctx.storage, scope, original, counts);
     const proofAt = performance.now();
     let reason: "drift" | "expired" | "no_baseline" | undefined;
     let notModified = false;
@@ -20806,7 +20820,23 @@ export class Agent extends DurableObject<Env> {
 
     return notModified
       ? { version, counts, notModified }
-      : { version, body, counts, notModified, reason, bump: bump() };
+      : { version, body: body(), counts, notModified, reason, bump: bump() };
+  }
+
+  private servedCopiedRows(rows: SavedSession[], secrets: readonly string[]): SavedSession[] {
+    let served: SavedSession[] | undefined;
+
+    if (!secrets.length) return rows;
+
+    for (const [index, row] of rows.entries()) {
+      if (this.remoteFacts.cachedPresence(row.id) !== true) continue;
+
+      const masked = maskCopiedRow(row, secrets);
+
+      if (masked !== row) (served ??= rows.slice())[index] = masked;
+    }
+
+    return served ?? rows;
   }
 
   private listDiagnosticFields({ work, ...baseline }: ListDiagnostics) {
@@ -20849,7 +20879,10 @@ export class Agent extends DurableObject<Env> {
     let built: SessionListSnapshot;
 
     if (verify)
-      return this.chiefRows(await this.verifiedSessions(scope, only, globals, now), globals);
+      return {
+        ...this.chiefRows(await this.verifiedSessions(scope, only, globals, now), globals),
+        secrets: globals.secrets,
+      };
 
     if (!ready || authoritative) {
       built = await this.liveSessions(
@@ -20879,7 +20912,7 @@ export class Agent extends DurableObject<Env> {
       ...this.listDiagnosticFields(diagnostics),
     });
 
-    return this.chiefRows(built, globals);
+    return { ...this.chiefRows(built, globals), secrets: globals.secrets };
   }
 
   private chiefRows(built: SessionListSnapshot, globals: ListGlobals): SessionListSnapshot {
@@ -22063,7 +22096,8 @@ export class Agent extends DurableObject<Env> {
         homedSearch: async (filter: HomedSearchFilter) =>
           this.homedSearch(filter, await sessions()),
       }),
-      sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
+      sessionTail: (session: string, window: TranscriptWindow) =>
+        this.sessionTail(session, window, sessions),
 
       remoteTail: async (session: string, window: TranscriptWindow) => {
         const publicId = parsePublicId(session);
@@ -22085,9 +22119,11 @@ export class Agent extends DurableObject<Env> {
       remoteSession: async (session: string) => {
         const facts = await this.remoteFacts.one(session, this.homesRecorded === true);
 
-        return facts === undefined ? undefined : remoteRow(facts);
+        return facts === undefined
+          ? undefined
+          : maskCopiedRow(remoteRow(facts), await this.titleSecrets());
       },
-      conversationIds: () => this.sessionConversations(),
+      conversationIds: () => this.sessionConversations(sessions),
       attachedRepositories: async (conversations: readonly number[]) => {
         const attached = new Map<number, string[]>();
 
@@ -24254,7 +24290,7 @@ export class Agent extends DurableObject<Env> {
     return found;
   }
 
-  private async sessionConversations() {
+  private async sessionConversations(sessions: () => Promise<SavedSession[]>) {
     const ids = new Map<string, number>();
     let start: string | undefined;
 
@@ -24269,7 +24305,7 @@ export class Agent extends DurableObject<Env> {
       start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
     } while (start);
 
-    for (const session of await this.sessions())
+    for (const session of await sessions())
       if (!ids.has(session.id) && isLocalConversationId(session.id))
         ids.set(session.id, Number(session.id));
 
@@ -24283,15 +24319,13 @@ export class Agent extends DurableObject<Env> {
   private async sessionTail(
     id: string,
     window: TranscriptWindow,
+    rows: () => Promise<SavedSession[]>,
   ): Promise<SessionTail | undefined> {
     const conversation = Option.getOrUndefined(await Effect.runPromise(this.conversation(id)));
 
     if (!conversation) return undefined;
 
-    const [sessions, secrets] = await Promise.all([
-      this.sessions(),
-      Effect.runPromise(this.secrets()),
-    ]);
+    const [sessions, secrets] = await Promise.all([rows(), Effect.runPromise(this.secrets())]);
 
     const session = sessions.find((candidate) => candidate.id === String(conversation.id)) ??
       (await this.aliasedSession(sessions, conversation.id)) ?? {

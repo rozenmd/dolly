@@ -6,6 +6,7 @@ import {
   type TaskGraph,
 } from "@earendil-works/pi-durable";
 import type { SavedSession } from "./session-contracts";
+import { maskCopiedRow } from "./copied-session-title";
 import { exceptionDetails } from "./diagnostics";
 import { liveStepKey, sessionActivity } from "./session-activity";
 import { SignInGuard, signInFields, socketTags } from "./socket-sign-in";
@@ -65,6 +66,7 @@ export class SessionsFeed {
   private pending?: Pending | undefined;
   private trailing?: ReturnType<typeof setTimeout> | undefined;
   private lastAnnouncedAt = 0;
+  private sending = Promise.resolve();
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -81,6 +83,8 @@ export class SessionsFeed {
     private readonly publicIds: (ids: readonly string[]) => Promise<ReadonlyMap<string, string>>,
 
     private readonly runningChanged: (ids: readonly string[]) => void,
+
+    private readonly isCopied: (id: string) => boolean,
   ) {}
 
   accept(sid?: string, devSeed = false) {
@@ -196,16 +200,42 @@ export class SessionsFeed {
     if (!batch) return;
     this.lastAnnouncedAt = Date.now();
 
+    this.sending = this.sending
+      .then(() => this.sendBatch(batch))
+      .catch((error) => console.warn("sessions_feed_send_failed", exceptionDetails(error)));
+    this.ctx.waitUntil(this.sending);
+  }
+
+  private async sendBatch(batch: Pending) {
+    if (!this.listening()) return;
+
+    let rows = [...batch.rows.values()];
+
+    if (rows.some((row) => this.isCopied(row.id))) {
+      const secrets = await this.secrets().catch(() => undefined);
+
+      if (secrets === undefined) {
+        this.signIns.send(
+          this.ctx.getWebSockets(TAG),
+          JSON.stringify({ type: "sessions", version: batch.version }),
+          { frame: true },
+        );
+
+        return;
+      }
+
+      rows = rows.map((row) => (this.isCopied(row.id) ? maskCopiedRow(row, secrets) : row));
+    }
+
     const activity = [...batch.activity].map(([id, activity]) => ({ id, activity }));
 
     const body = JSON.stringify({
       type: "sessions",
       version: batch.version,
       ...(!batch.structural && { previous: batch.previous }),
-      ...(batch.rows.size > 0 && { rows: [...batch.rows.values()] }),
+      ...(rows.length > 0 && { rows }),
 
-      ...(activity.length > 0 &&
-        (batch.rows.size ? { activities: activity } : { sessions: activity })),
+      ...(activity.length > 0 && (rows.length ? { activities: activity } : { sessions: activity })),
     });
 
     this.signIns.send(this.ctx.getWebSockets(TAG), body, { frame: true });
