@@ -858,6 +858,63 @@ it("reads copied titles and areas with the current credential without changing t
   }
 }, 60_000);
 
+it("masks copied rows when a list build races a new version", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+  const secret = "sample-credential-for-list-race";
+  const title = `Review ${secret}`;
+  const area = `Routing ${secret}`;
+
+  try {
+    await startCopiedOrchestrator(home, area, "Ready");
+
+    const renamed = await home.route("PUT", `/api/sessions/${home.publicId}/title`, { title });
+
+    expect(renamed.status).toBe(200);
+    await expect
+      .poll(() => copiedFacts(home.publicId))
+      .toMatchObject({ row: { title, area }, running: false });
+    await storeCopyCredential(secret);
+
+    const owner = ownerStub();
+
+    await owner.sessionsPage("all");
+
+    const { previous, raced } = await runInDurableObject(owner, async (agent) => {
+      const build = agent["buildSessions"].bind(agent);
+
+      agent["buildSessions"] = async (...args) => {
+        agent["buildSessions"] = build;
+
+        const result = await build(...args);
+
+        agent["sessionsChanged"]("writer:credentials");
+
+        return result;
+      };
+
+      return { previous: agent["sessionsVersion"], raced: await agent.sessionsPage("all") };
+    });
+
+    const after = await owner.sessionsPage("all");
+
+    expect(raced).toMatchObject({ reason: "race", version: previous, notModified: false });
+    expect(after.version).toBeGreaterThan(raced.version);
+    expect(
+      Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(SavedSession)))(raced.body).find(
+        (row) => row.id === home.publicId,
+      ),
+    ).toMatchObject({
+      title: "Review [redacted]",
+      area: "Routing [redacted]",
+    });
+  } finally {
+    vi.restoreAllMocks();
+    await abortAllDurableObjects();
+  }
+}, 60_000);
+
 it("masks every original range in the copied title and area", async () => {
   await prepare("session-object");
 
