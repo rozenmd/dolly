@@ -2155,3 +2155,132 @@ it("runs the first sandbox action in the reviewed checkout despite an active att
   expect.soft(prepare.mock.calls.map(([config]) => config.repository)).toEqual([REPOSITORY]);
   expect.soft(run.mock.calls).toEqual([["git status --short --branch"]]);
 }, 60_000);
+
+for (const kind of ["owner review", "session-object review", "owner web"] as const) {
+  it(`keeps repository context appropriate for a resumed ${kind} prompt`, async () => {
+    const fixture = scopeGitHub();
+    const hosted = kind === "session-object review";
+    const inventory = "Fixture inventory from the active checkout";
+
+    vi.spyOn(Sandbox.prototype, "skills").mockResolvedValue({ status: "ready", inventory });
+    await setupScope(fixture, hosted);
+    scopeScript(fixture, []);
+
+    const start = async () => {
+      if (kind !== "owner web") return deliverScopeReview();
+
+      const home = new Home("owner");
+
+      await home.startWeb("Start the fixture session", {
+        body: { workspace: { repository: REPOSITORY, ref: "main" } },
+        answer: done,
+      });
+
+      return { id: home.publicId, hosted: false };
+    };
+
+    const self = await start();
+
+    expect(self.hosted).toBe(hosted);
+    await scopeResults(self, 0);
+
+    const stub = hostingId(self.id, self.hosted);
+
+    await runInDurableObject(stub, async (agent) => {
+      const conversation = await Effect.runPromise(agent["conversation"](self.id));
+
+      if (Option.isNone(conversation)) throw new Error("Expected a saved conversation");
+
+      const id = conversation.value.id;
+      const harness = agent["harness"];
+
+      await harness.commit(async (tx) => {
+        const workspace = await tx.doc(ConversationWorkspace, id);
+
+        if (workspace.config === null) throw new Error("Expected a saved checkout");
+
+        if (kind !== "owner web") expect(workspace.reviewTarget?.repository).toBe(REPOSITORY);
+
+        delete workspace.reviewTarget;
+        delete workspace.config.readOnly;
+        delete workspace.readOnly;
+        selectRepository(
+          workspace,
+          { action: "attach", repository: PRIVATE_REPO, ref: "main" },
+          String(id),
+        );
+      }, BACKGROUND_CONTEXT);
+
+      const workspace = await harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+
+      expect(workspace?.reviewTarget).toBeUndefined();
+      expect(workspace?.readOnly).toBeUndefined();
+      expect(workspace?.config?.readOnly).toBeUndefined();
+      expect(workspace).toMatchObject({
+        activeRepository: PRIVATE_REPO,
+        attached: [{ repository: PRIVATE_REPO }],
+      });
+    });
+    await abortAllDurableObjects();
+
+    const requests: string[] = [];
+
+    mockFetch(async (input, init) => {
+      const request = new Request(input, init);
+
+      if (new URL(request.url).hostname !== "api.openai.com") return fixture.handler(input, init);
+
+      requests.push(await request.text());
+
+      return answer("Fixture resumed");
+    });
+
+    expect(
+      await hostingId(self.id, self.hosted).prompt(
+        self.id,
+        "Resume the fixture session",
+        crypto.randomUUID(),
+      ),
+    ).toBeDefined();
+    await expect
+      .poll(
+        async () =>
+          (await hostingId(self.id, self.hosted).transcript(self.id))?.includes("Fixture resumed"),
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    expect(requests).toHaveLength(1);
+
+    const request = requests[0] ?? "";
+
+    const workspaceSections = Array.from(
+      request.matchAll(/<workspace-context>([\s\S]*?)<\/workspace-context>/g),
+      ([, value]) => value,
+    );
+
+    const skillsSections = Array.from(
+      request.matchAll(/<repository-skills>([\s\S]*?)<\/repository-skills>/g),
+      ([, value]) => value,
+    );
+
+    const workspaceContext = workspaceSections.join("\n");
+    const repositorySkills = skillsSections.join("\n");
+
+    expect(workspaceSections.length).toBeGreaterThan(0);
+    expect(skillsSections.length).toBeGreaterThan(0);
+
+    if (kind === "owner web") {
+      expect(workspaceContext).toContain(PRIVATE_REPO);
+      expect(repositorySkills).toContain(PRIVATE_REPO);
+      expect(repositorySkills).toContain(inventory);
+    } else {
+      const otherRepositories = ALL_INSTALLED.filter((repository) => repository !== REPOSITORY);
+
+      for (const repository of otherRepositories) {
+        expect.soft(request.toLowerCase()).not.toContain(repository);
+        expect.soft(workspaceContext.toLowerCase()).not.toContain(repository);
+        expect.soft(repositorySkills.toLowerCase()).not.toContain(repository);
+      }
+    }
+  }, 60_000);
+}
