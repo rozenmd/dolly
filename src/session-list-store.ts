@@ -98,6 +98,9 @@ const SCOPE_WHERE: Record<SessionScope, string> = {
 };
 
 export class SessionListStore {
+  private saveCounts = { saved: 0, skipped: 0 };
+  private readonly seenRedactions = new Set<string>();
+
   constructor(
     private readonly sql: SqlStorage,
     private readonly deps: SessionListStoreDeps,
@@ -225,12 +228,31 @@ export class SessionListStore {
     const version = this.meta(VERSION_KEY);
     const secrets = this.meta(REDACTION_KEY);
 
-    if (version !== undefined && version !== String(ROW_VERSION)) {
+    const rowVersionMismatch = version !== undefined && version !== String(ROW_VERSION);
+    const redactionMismatch = secrets !== undefined && secrets !== redaction;
+    const reasons = [];
+
+    if (rowVersionMismatch) reasons.push("row_shape");
+
+    if (redactionMismatch) reasons.push("redaction");
+
+    if (reasons.length > 0) {
+      console.info("session_list_not_ready", {
+        event: "session_list_not_ready",
+        reasons,
+        wasReady: this.meta(FILLED_KEY) !== undefined,
+        returned: this.seenRedactions.has(redaction),
+      });
+    }
+
+    this.seenRedactions.add(redaction);
+
+    if (rowVersionMismatch) {
       this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILLED_KEY);
       this.markAllDirty();
     }
 
-    if (secrets !== undefined && secrets !== redaction) {
+    if (redactionMismatch) {
       this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILLED_KEY);
       this.markAllDirty();
     }
@@ -403,13 +425,22 @@ export class SessionListStore {
 
     if (current !== undefined && current !== redaction) return false;
 
-    this.putRow(built, version, now);
+    if (this.putRow(built, version, now)) this.saveCounts.saved += 1;
+    else this.saveCounts.skipped += 1;
 
     return true;
   }
 
+  takeSaveCounts(): { saved: number; skipped: number } {
+    const counts = this.saveCounts;
+
+    this.saveCounts = { saved: 0, skipped: 0 };
+
+    return counts;
+  }
+
   private putRow(built: BuiltSessionRow, version: number, now: number) {
-    this.sql.exec(
+    const result = this.sql.exec(
       `INSERT INTO session_list (conversation_id, public_id, parent_id, workspace_id, row_workspace,
          running, kind, archived, pinned, sort_at, pull_key, ready_expires, row, built_version,
          built_at, last_checked_at)
@@ -421,7 +452,19 @@ export class SessionListStore {
          sort_at = excluded.sort_at, pull_key = excluded.pull_key,
          ready_expires = excluded.ready_expires, row = excluded.row,
          built_version = excluded.built_version, built_at = excluded.built_at,
-         last_checked_at = 0`,
+         last_checked_at = 0
+       WHERE session_list.public_id IS NOT excluded.public_id
+          OR session_list.parent_id IS NOT excluded.parent_id
+          OR session_list.workspace_id IS NOT excluded.workspace_id
+          OR session_list.row_workspace IS NOT excluded.row_workspace
+          OR session_list.running IS NOT excluded.running
+          OR session_list.kind IS NOT excluded.kind
+          OR session_list.archived IS NOT excluded.archived
+          OR session_list.pinned IS NOT excluded.pinned
+          OR session_list.sort_at IS NOT excluded.sort_at
+          OR session_list.pull_key IS NOT excluded.pull_key
+          OR session_list.ready_expires IS NOT excluded.ready_expires
+          OR session_list.row IS NOT excluded.row`,
       built.conversationId,
       built.row.id,
       built.row.parentId ?? null,
@@ -438,6 +481,8 @@ export class SessionListStore {
       version,
       now,
     );
+
+    return result.rowsWritten > 0;
   }
 
   private clearDirty(ids: readonly string[], upto: number) {
@@ -470,18 +515,23 @@ export class SessionListStore {
 
     if (current !== undefined && current !== redaction) return 0;
     const now = this.deps.now();
-    let written = 0;
 
     for (let offset = 0; offset < builts.length; offset += WRITE_BATCH) {
       const chunk = builts.slice(offset, offset + WRITE_BATCH);
 
-      this.deps.storage.transactionSync(() => {
-        for (const built of chunk) this.putRow(built, version, now);
+      const saved = this.deps.storage.transactionSync(() => {
+        let saved = 0;
+
+        for (const built of chunk) if (this.putRow(built, version, now)) saved += 1;
+
+        return saved;
       });
-      written += chunk.length;
+
+      this.saveCounts.saved += saved;
+      this.saveCounts.skipped += chunk.length - saved;
     }
 
-    return written;
+    return builts.length;
   }
 
   remove(conversationId: string) {

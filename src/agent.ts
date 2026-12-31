@@ -21031,49 +21031,60 @@ export class Agent extends DurableObject<Env> {
   ) {
     const started = performance.now();
 
-    const globals = await this.listGlobals(mode === "normal");
-    const verify = this.env.DOLLY_TEST === "1";
+    try {
+      const globals = await this.listGlobals(mode === "normal");
+      const verify = this.env.DOLLY_TEST === "1";
 
-    const now = Date.now();
+      const now = Date.now();
 
-    const ready = this.sessionList.adopt(globals.redaction);
-    let built: SessionListSnapshot;
+      const ready = this.sessionList.adopt(globals.redaction);
+      let built: SessionListSnapshot;
 
-    if (verify)
-      return {
-        ...this.chiefRows(await this.verifiedSessions(scope, only, globals, now), globals),
-        secrets: globals.secrets,
-      };
+      if (verify)
+        return {
+          ...this.chiefRows(await this.verifiedSessions(scope, only, globals, now), globals),
+          secrets: globals.secrets,
+        };
 
-    if (!ready || authoritative) {
-      built = await this.liveSessions(
+      if (!ready || authoritative) {
+        built = await this.liveSessions(
+          scope,
+          only,
+          globals,
+          now,
+          ready ? "authoritative" : "not_ready",
+          diagnostics.work,
+        );
+      } else {
+        built = await this.storedSessions(scope, only, globals, now, diagnostics.work);
+      }
+
+      if (mode === "normal") this.scheduleSessionListMaintenance(globals);
+
+      console.info("session_list_serve", {
+        event: "session_list_serve",
         scope,
-        only,
-        globals,
-        now,
-        ready ? "authoritative" : "not_ready",
-        diagnostics.work,
-      );
-    } else {
-      built = await this.storedSessions(scope, only, globals, now, diagnostics.work);
+        single: only !== undefined,
+        path: built.path ?? "stored",
+        reason: built.reason,
+        rows: built.sessions.length,
+        ready,
+        dirty: this.sessionList.dirtyCount(),
+        ms: this.elapsedMs(started),
+        ...this.listDiagnosticFields(diagnostics),
+      });
+
+      return { ...this.chiefRows(built, globals), secrets: globals.secrets };
+    } finally {
+      this.logSessionListSaves();
     }
+  }
 
-    if (mode === "normal") this.scheduleSessionListMaintenance(globals);
+  private logSessionListSaves() {
+    const { saved, skipped } = this.sessionList.takeSaveCounts();
 
-    console.info("session_list_serve", {
-      event: "session_list_serve",
-      scope,
-      single: only !== undefined,
-      path: built.path ?? "stored",
-      reason: built.reason,
-      rows: built.sessions.length,
-      ready,
-      dirty: this.sessionList.dirtyCount(),
-      ms: this.elapsedMs(started),
-      ...this.listDiagnosticFields(diagnostics),
-    });
-
-    return { ...this.chiefRows(built, globals), secrets: globals.secrets };
+    if (saved + skipped > 0)
+      console.info("session_list_saves", { event: "session_list_saves", saved, skipped });
   }
 
   private chiefRows(built: SessionListSnapshot, globals: ListGlobals): SessionListSnapshot {
@@ -21636,67 +21647,71 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async sessionListMaintenance(redaction: string, globals?: ListGlobals) {
-    const now = Date.now();
-
-    if (!this.sessionList.ready(redaction)) {
-      if (!this.sessionList.claimTask("fill", now, FILL_INTERVAL_MS)) return;
-
-      await this.fillTask(redaction, globals);
-
-      return;
-    }
-
-    if (this.sessionList.dirtyCount() > DIRTY_LIMIT) {
-      if (!this.sessionList.claimTask("drain", now, DRAIN_INTERVAL_MS)) return;
-
-      await this.drainTask(redaction, globals);
-
-      return;
-    }
-
-    const guards = [
-      {
-        task: "sweep" as const,
-        interval: SWEEP_INTERVAL_MS,
-        last: this.sessionList.taskLastRun("sweep"),
-      },
-      {
-        task: "presence" as const,
-        interval: PRESENCE_INTERVAL_MS,
-        last: this.sessionList.taskLastRun("presence"),
-      },
-    ].filter(({ interval, last }) => last === 0 || now - last >= interval);
-
-    const next = guards.sort((a, b) => a.last - b.last)[0];
-
-    if (!next || !this.sessionList.claimTask(next.task, now, next.interval)) return;
-
-    if (next.task === "sweep") {
-      await this.sweepTask(redaction, globals);
-
-      return;
-    }
-
     try {
-      const started = performance.now();
+      const now = Date.now();
 
-      const missing = await this.sessionList.presenceSlice(
-        MAINTENANCE_PRESENCE_IDS,
-        MAINTENANCE_BUDGET_MS,
-      );
+      if (!this.sessionList.ready(redaction)) {
+        if (!this.sessionList.claimTask("fill", now, FILL_INTERVAL_MS)) return;
 
-      if (missing > 0) this.sessionAliasesCache = undefined;
+        await this.fillTask(redaction, globals);
 
-      console.info("session_list_presence", {
-        event: "session_list_presence",
-        missing,
-        ms: this.elapsedMs(started),
-      });
-    } catch (error) {
-      console.warn("session_list_maintenance_failed", {
-        event: "session_list_maintenance_failed",
-        ...exceptionDetails(error),
-      });
+        return;
+      }
+
+      if (this.sessionList.dirtyCount() > DIRTY_LIMIT) {
+        if (!this.sessionList.claimTask("drain", now, DRAIN_INTERVAL_MS)) return;
+
+        await this.drainTask(redaction, globals);
+
+        return;
+      }
+
+      const guards = [
+        {
+          task: "sweep" as const,
+          interval: SWEEP_INTERVAL_MS,
+          last: this.sessionList.taskLastRun("sweep"),
+        },
+        {
+          task: "presence" as const,
+          interval: PRESENCE_INTERVAL_MS,
+          last: this.sessionList.taskLastRun("presence"),
+        },
+      ].filter(({ interval, last }) => last === 0 || now - last >= interval);
+
+      const next = guards.sort((a, b) => a.last - b.last)[0];
+
+      if (!next || !this.sessionList.claimTask(next.task, now, next.interval)) return;
+
+      if (next.task === "sweep") {
+        await this.sweepTask(redaction, globals);
+
+        return;
+      }
+
+      try {
+        const started = performance.now();
+
+        const missing = await this.sessionList.presenceSlice(
+          MAINTENANCE_PRESENCE_IDS,
+          MAINTENANCE_BUDGET_MS,
+        );
+
+        if (missing > 0) this.sessionAliasesCache = undefined;
+
+        console.info("session_list_presence", {
+          event: "session_list_presence",
+          missing,
+          ms: this.elapsedMs(started),
+        });
+      } catch (error) {
+        console.warn("session_list_maintenance_failed", {
+          event: "session_list_maintenance_failed",
+          ...exceptionDetails(error),
+        });
+      }
+    } finally {
+      this.logSessionListSaves();
     }
   }
 
