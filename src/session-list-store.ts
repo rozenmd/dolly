@@ -245,7 +245,18 @@ export class SessionListStore {
       });
     }
 
-    this.seenRedactions.add(redaction);
+    for (const fingerprint of [secrets, redaction]) {
+      if (fingerprint === undefined) continue;
+
+      this.seenRedactions.delete(fingerprint);
+      this.seenRedactions.add(fingerprint);
+
+      if (this.seenRedactions.size > 32) {
+        const oldest = this.seenRedactions.values().next().value;
+
+        if (oldest !== undefined) this.seenRedactions.delete(oldest);
+      }
+    }
 
     if (rowVersionMismatch) {
       this.sql.exec("DELETE FROM session_list_meta WHERE key = ?", FILLED_KEY);
