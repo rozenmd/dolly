@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { LiveDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { Effect } from "effect";
 import { GitHubThreads } from "../src/github-inbox";
-import { DIRTY_LIMIT } from "../src/session-list-store";
+import { DIRTY_LIMIT, ROW_VERSION, SessionListStore } from "../src/session-list-store";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import type { SavedSession, SessionScope } from "../src/session-contracts";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
@@ -1367,7 +1367,7 @@ it("reaches and repairs later sweep rows despite repeated unchanged rebuilds of 
   });
 });
 
-it.each(["adoptLive", "rebuildDirty", "fillSlice"] as const)(
+it.each(["putRebuilt", "adoptLive", "rebuildDirty", "fillSlice"] as const)(
   "%s clears both aliases up to the snapshot and rebuilds a newer mark later",
   async (path) => {
     const session = await seed();
@@ -1403,7 +1403,9 @@ it.each(["adoptLive", "rebuildDirty", "fillSlice"] as const)(
             return built;
           });
 
-          if (path === "adoptLive") {
+          if (path === "putRebuilt") {
+            expect(store.putRebuilt(await build(), 2, redaction, snapshot)).toBe(true);
+          } else if (path === "adoptLive") {
             expect(store.adoptLive(redaction, [await build()], false, 2, snapshot)).toBe(true);
           } else if (path === "rebuildDirty") {
             expect(await store.rebuildDirty(2, redaction, 1, build)).toBe(1);
@@ -1493,29 +1495,346 @@ it("writes only rows whose stored text changes after a secret change", async () 
     const before = persisted();
     expect(before).toHaveLength(2);
     expect(store.storedRow(masked.id)).toContain(secret);
-    await Effect.runPromise(
-      agent["credentials"].put("anthropic", { type: "api_key", key: secret }),
+    const writes = observeListWrites(sql);
+
+    try {
+      await Effect.runPromise(
+        agent["credentials"].put("anthropic", { type: "api_key", key: secret }),
+      );
+      const globals = await agent["listGlobals"](false);
+      expect(globals.redaction).not.toBe(initial.redaction);
+      store.adopt(globals.redaction);
+      expect(
+        await store.fill(
+          globals.redaction,
+          () => 2,
+          agent["rowBuilder"](await agent["beginPass"](globals)),
+        ),
+      ).toBe(true);
+      expect(persisted()).toHaveLength(2);
+      expect(
+        persisted()
+          .filter((row) => row.built_version === 2)
+          .map((row) => row.conversation_id),
+      ).toEqual([masked.id]);
+      expect(persisted().find((row) => row.conversation_id === plain.id)).toEqual(
+        before.find((row) => row.conversation_id === plain.id),
+      );
+      expect(store.storedRow(masked.id)).toContain("Check [redacted]");
+      expect(store.storedRow(masked.id)).not.toContain(secret);
+      expect(writes.writingStatements()).toBe(1);
+    } finally {
+      writes.restore();
+    }
+  });
+});
+
+it("takes and resets save counts without touching durable storage", async () => {
+  const first = await seed();
+  const second = await seed("Second", 2);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = agent["sessionList"];
+    const { redaction } = await agent["listGlobals"](false);
+    const one = (await agent["buildStoredRow"](first.cid))!;
+    const two = (await agent["buildStoredRow"](second.cid))!;
+    store.adopt(redaction);
+    expect(store.put(one, 1, redaction)).toBe(true);
+    expect(store.putAll([one, two], 2, redaction)).toBe(2);
+    expect(store.put({ ...one, row: { ...one.row, title: "Updated first" } }, 3, redaction)).toBe(
+      true,
     );
+    expect(store.put(one, 4, "fixture-stale-redaction")).toBe(false);
+    const storage = state.storage;
+
+    const spies = [
+      vi.spyOn(storage.sql, "exec"),
+      vi.spyOn(storage, "put"),
+      vi.spyOn(storage, "delete"),
+      vi.spyOn(storage.kv, "put"),
+      vi.spyOn(storage.kv, "delete"),
+    ];
+
+    try {
+      expect(store.takeSaveCounts()).toEqual({ saved: 3, skipped: 1 });
+      expect(store.takeSaveCounts()).toEqual({ saved: 0, skipped: 0 });
+
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+});
+
+it("logs exact maintenance save summaries only for passes with save attempts", async () => {
+  const session = await seed();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = agent["sessionList"];
     const globals = await agent["listGlobals"](false);
-    expect(globals.redaction).not.toBe(initial.redaction);
+    const { redaction } = globals;
+    const built = (await agent["buildStoredRow"](session.cid))!;
+    store.adopt(redaction);
+    expect(store.put(built, 1, redaction)).toBe(true);
+    store.takeSaveCounts();
+    store.markDirty([session.id]);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const writes = observeListWrites(state.storage.sql);
+    const event = "session_list_saves";
+    const summaries = () => info.mock.calls.filter(([name]) => name === event);
+
+    try {
+      await agent["sessionListMaintenance"](redaction, globals);
+      expect(store.ready(redaction)).toBe(true);
+      expect(summaries()).toEqual([[event, { event, saved: 0, skipped: 1 }]]);
+      expect(writes.rowsWritten()).toBe(0);
+      state.storage.sql.exec(
+        "UPDATE session_list SET row = json_set(row, '$.title', ?) WHERE conversation_id = ?",
+        "Wrong stored title",
+        session.id,
+      );
+      info.mockClear();
+      await agent["sessionListMaintenance"](redaction, globals);
+      expect(store.storedRow(session.id)).toBe(JSON.stringify(built.row));
+      expect(summaries()).toEqual([[event, { event, saved: 1, skipped: 0 }]]);
+      info.mockClear();
+      await agent["sessionListMaintenance"](redaction, globals);
+      expect(summaries()).toEqual([]);
+    } finally {
+      info.mockRestore();
+      writes.restore();
+    }
+  });
+});
+
+it("logs only bounded adoption reasons, prior readiness and fingerprint reuse", async () => {
+  const session = await seed();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = agent["sessionList"];
+    const storage = state.storage;
+    const a = "fixture-fingerprint-a";
+    const b = "fixture-fingerprint-b";
+
+    const ageRowVersion = () =>
+      storage.sql.exec(
+        "UPDATE session_list_meta SET value = ? WHERE key = 'row-shape'",
+        String(ROW_VERSION - 1),
+      );
+
+    const built = (await agent["buildStoredRow"](session.cid))!;
+    const event = "session_list_not_ready";
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const adoption = () => info.mock.calls.filter(([name]) => name === event);
+
+    const check = (
+      fingerprint: string,
+      reasons: string[],
+      wasReady: boolean,
+      returned: boolean,
+    ) => {
+      info.mockClear();
+      const exec = vi.spyOn(storage.sql, "exec");
+
+      const spies = [
+        vi.spyOn(storage, "put"),
+        vi.spyOn(storage, "delete"),
+        vi.spyOn(storage.kv, "put"),
+        vi.spyOn(storage.kv, "delete"),
+      ];
+
+      try {
+        expect(store.adopt(fingerprint)).toBe(false);
+        const calls = adoption();
+        expect(calls).toEqual([
+          [event, { event, reasons: expect.arrayContaining(reasons), wasReady, returned }],
+        ]);
+        expect(calls[0]?.[1].reasons).toHaveLength(reasons.length);
+
+        for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+
+        const mutations = exec.mock.calls.filter(
+          (_, index) => (exec.mock.results[index]?.value?.rowsWritten ?? 0) > 0,
+        );
+
+        for (const [query, key] of mutations) {
+          if (/^INSERT INTO session_list_meta\b/i.test(query.trim())) {
+            expect(["row-shape", "redaction", "dirty-mark"]).toContain(key);
+          } else {
+            expect(query.trim()).toMatch(
+              /^(?:DELETE FROM session_list_meta|INSERT INTO session_list_dirty)\b/i,
+            );
+
+            if (/^DELETE/i.test(query.trim())) expect(key).toBe("filled");
+          }
+        }
+      } finally {
+        exec.mockRestore();
+
+        for (const spy of spies) spy.mockRestore();
+      }
+    };
+
+    try {
+      expect(store.adopt(a)).toBe(false);
+      expect(store.put(built, 1, a)).toBe(true);
+      expect(store.adopt(a)).toBe(false);
+      expect(adoption()).toEqual([]);
+      store.setFilled();
+      check(b, ["redaction"], true, false);
+      ageRowVersion();
+      check(b, ["row_shape"], false, true);
+      store.setFilled();
+      ageRowVersion();
+      check(a, ["row_shape", "redaction"], true, true);
+      info.mockClear();
+      expect(store.adopt(a)).toBe(false);
+      expect(adoption()).toEqual([]);
+    } finally {
+      info.mockRestore();
+    }
+  });
+});
+
+it("remembers the persisted redaction and only the 32 most recently seen fingerprints", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent, state) => {
+    const a = "fixture-redaction-a";
+    const b = "fixture-redaction-b";
+    agent["sessionList"].adopt(a);
+    const storage = state.storage;
+
+    const reopened = new SessionListStore(storage.sql, {
+      storage,
+      now: () => Date.now(),
+      build: async () => null,
+      conversations: async () => ({ ids: [] }),
+    });
+
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const event = "session_list_not_ready";
+
+    const check = (fingerprint: string, returned: boolean) => {
+      info.mockClear();
+      expect(reopened.adopt(fingerprint)).toBe(false);
+      expect(info.mock.calls.filter(([name]) => name === event)).toEqual([
+        [event, { event, reasons: ["redaction"], wasReady: false, returned }],
+      ]);
+    };
+
+    try {
+      check(b, false);
+      check(a, true);
+      check(b, true);
+
+      for (let index = 0; index < 30; index++) check(`fixture-other-${index}`, false);
+      check(a, true);
+      check("fixture-one-more", false);
+      check(b, false);
+      check(a, true);
+    } finally {
+      info.mockRestore();
+    }
+  });
+});
+
+it("reports only attempts in committed batches when a later batch rolls back", async () => {
+  const first = await seed();
+  const second = await seed("Second", 2);
+  const third = await seed("Third", 3);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = agent["sessionList"];
+    const { redaction } = await agent["listGlobals"](false);
+    const one = (await agent["buildStoredRow"](first.cid))!;
+    const two = (await agent["buildStoredRow"](second.cid))!;
+    const three = (await agent["buildStoredRow"](third.cid))!;
+    const collision = { ...three, row: { ...three.row, id: one.row.id } };
+    const sql = state.storage.sql;
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const event = "session_list_saves";
+    const original = agent["sweepTask"];
+    sql.exec("CREATE UNIQUE INDEX fixture_unique_public ON session_list (public_id)");
+    store.adopt(redaction);
+    store.setFilled();
+    agent["sweepTask"] = async () => {
+      store.putAll([...Array.from({ length: 51 }, () => one), two, collision], 1, redaction);
+    };
+
+    try {
+      await expect(agent["sessionListMaintenance"](redaction)).rejects.toThrow(/unique/i);
+      expect(store.size()).toBe(1);
+      expect(store.storedRow(first.id)).toBe(JSON.stringify(one.row));
+      expect(store.storedRow(second.id)).toBeUndefined();
+      expect(store.storedRow(third.id)).toBeUndefined();
+      expect(info.mock.calls.filter(([name]) => name === event)).toEqual([
+        [event, { event, saved: 1, skipped: 49 }],
+      ]);
+      expect(store.takeSaveCounts()).toEqual({ saved: 0, skipped: 0 });
+    } finally {
+      agent["sweepTask"] = original;
+      info.mockRestore();
+      sql.exec("DROP INDEX fixture_unique_public");
+    }
+  });
+});
+
+it("reports combined attempts when a list read overlaps maintenance and throws", async () => {
+  const session = await seed();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const globals = await agent["listGlobals"](false);
+    const store = agent["sessionList"];
+    const built = (await agent["buildStoredRow"](session.cid))!;
+    const setting = agent["env"].DOLLY_TEST;
+    agent["env"].DOLLY_TEST = "0";
     store.adopt(globals.redaction);
-    expect(
-      await store.fill(
-        globals.redaction,
-        () => 2,
-        agent["rowBuilder"](await agent["beginPass"](globals)),
-      ),
-    ).toBe(true);
-    expect(persisted()).toHaveLength(2);
-    expect(
-      persisted()
-        .filter((row) => row.built_version === 2)
-        .map((row) => row.conversation_id),
-    ).toEqual([masked.id]);
-    expect(persisted().find((row) => row.conversation_id === plain.id)).toEqual(
-      before.find((row) => row.conversation_id === plain.id),
-    );
-    expect(store.storedRow(masked.id)).toContain("Check [redacted]");
-    expect(store.storedRow(masked.id)).not.toContain(secret);
+    store.setFilled();
+    const event = "session_list_saves";
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const failure = new Error("Fixture failure after saving");
+    const originalLive = agent["liveSessions"];
+    const originalSweep = agent["sweepTask"];
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+
+    agent["liveSessions"] = async () => {
+      store.put(built, 1, globals.redaction);
+      started.resolve();
+      await release.promise;
+      store.put(built, 2, globals.redaction);
+      throw failure;
+    };
+
+    agent["sweepTask"] = async () => {
+      await started.promise;
+      store.put(built, 3, globals.redaction);
+      release.resolve();
+    };
+
+    try {
+      const read = expect(agent["buildSessions"]("all", undefined, true)).rejects.toBe(failure);
+      await Promise.all([read, agent["sessionListMaintenance"](globals.redaction, globals)]);
+      expect(store.storedRow(session.id)).toBe(JSON.stringify(built.row));
+      const calls = info.mock.calls.filter(([name]) => name === event);
+      let saves = 0;
+      let skips = 0;
+
+      for (const call of calls) {
+        const [, { saved, skipped }] = call;
+        expect(call).toEqual([event, { event, saved, skipped }]);
+        expect(saved + skipped).toBeGreaterThan(0);
+        saves += saved;
+        skips += skipped;
+      }
+
+      expect({ saved: saves, skipped: skips }).toEqual({ saved: 1, skipped: 2 });
+      expect(store.takeSaveCounts()).toEqual({ saved: 0, skipped: 0 });
+    } finally {
+      release.resolve();
+      agent["liveSessions"] = originalLive;
+      agent["sweepTask"] = originalSweep;
+      agent["env"].DOLLY_TEST = setting;
+      info.mockRestore();
+    }
   });
 });

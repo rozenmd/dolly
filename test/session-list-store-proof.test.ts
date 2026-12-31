@@ -213,6 +213,7 @@ it("rechecks an expired active-list validator without rewriting rows and saves o
       "Unchanged title",
     ]);
     expect(meter.rowsWritten()).toBeGreaterThan(0);
+    expect(meter.writingStatements()).toBe(1);
     expect(initialSummaries).toEqual([[event, { event, saved: 2, skipped: 0 }]]);
     expect(quietSummaries).toEqual([]);
     expect(checkedSummaries).toEqual([[event, { event, saved: 0, skipped: 2 }]]);
