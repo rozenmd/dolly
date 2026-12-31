@@ -1428,3 +1428,94 @@ it.each(["adoptLive", "rebuildDirty", "fillSlice"] as const)(
     });
   },
 );
+
+it("finishes filling when all rows are unchanged and refuses an old redaction", async () => {
+  const sessions = [await seed("First"), await seed("Second", 2)];
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = agent["sessionList"];
+    const { redaction } = await agent["listGlobals"](false);
+    const rows: BuiltSessionRow[] = [];
+
+    for (const session of sessions) rows.push((await agent["buildStoredRow"](session.cid))!);
+
+    store.adopt(redaction);
+    expect(store.putAll(rows, 1, redaction)).toBe(2);
+    const nextRedaction = "fixture-next-redaction";
+    expect(store.adopt(nextRedaction)).toBe(false);
+    expect(store.dirtyCount()).toBe(2);
+
+    const build = vi.fn(
+      async (id: ConversationId) => rows.find((row) => row.conversationId === String(id)) ?? null,
+    );
+
+    const writes = observeListWrites(state.storage.sql);
+
+    try {
+      expect(store.put(rows[0]!, 2, redaction)).toBe(false);
+      expect(store.ready(nextRedaction)).toBe(false);
+      expect(await store.fill(nextRedaction, () => 2, build)).toBe(true);
+      expect(build).toHaveBeenCalledTimes(2);
+      expect(store.dirtyCount()).toBe(0);
+      expect(store.ready(nextRedaction)).toBe(true);
+      expect(writes.rowsWritten()).toBe(0);
+    } finally {
+      writes.restore();
+    }
+  });
+});
+
+it("writes only rows whose stored text changes after a secret change", async () => {
+  const secret = "fixture-only-opaque-credential";
+  const masked = await seed(`Check ${secret}`);
+  const plain = await seed("Plain fixture", 2);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const sql = state.storage.sql;
+    const store = agent["sessionList"];
+    const initial = await agent["listGlobals"](false);
+    store.adopt(initial.redaction);
+
+    const rows = [
+      (await agent["buildStoredRow"](masked.cid))!,
+      (await agent["buildStoredRow"](plain.cid))!,
+    ];
+
+    expect(store.putAll(rows, 1, initial.redaction)).toBe(2);
+
+    const persisted = () =>
+      sql
+        .exec<{ conversation_id: string; built_version: number; row: string }>(
+          "SELECT * FROM session_list ORDER BY conversation_id",
+        )
+        .toArray();
+
+    const before = persisted();
+    expect(before).toHaveLength(2);
+    expect(store.storedRow(masked.id)).toContain(secret);
+    await Effect.runPromise(
+      agent["credentials"].put("anthropic", { type: "api_key", key: secret }),
+    );
+    const globals = await agent["listGlobals"](false);
+    expect(globals.redaction).not.toBe(initial.redaction);
+    store.adopt(globals.redaction);
+    expect(
+      await store.fill(
+        globals.redaction,
+        () => 2,
+        agent["rowBuilder"](await agent["beginPass"](globals)),
+      ),
+    ).toBe(true);
+    expect(persisted()).toHaveLength(2);
+    expect(
+      persisted()
+        .filter((row) => row.built_version === 2)
+        .map((row) => row.conversation_id),
+    ).toEqual([masked.id]);
+    expect(persisted().find((row) => row.conversation_id === plain.id)).toEqual(
+      before.find((row) => row.conversation_id === plain.id),
+    );
+    expect(store.storedRow(masked.id)).toContain("Check [redacted]");
+    expect(store.storedRow(masked.id)).not.toContain(secret);
+  });
+});
