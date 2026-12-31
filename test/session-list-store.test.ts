@@ -10,6 +10,8 @@ import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults"
 import type { SavedSession, SessionScope } from "../src/session-contracts";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers, signIn } from "./session";
+import { observeListWrites } from "./session-list-sql";
+import type { BuiltSessionRow } from "../src/session-list";
 
 beforeEach(async () => {
   await reset();
@@ -1140,3 +1142,289 @@ it("keeps the rows, counts and migration flag of overlapping scope reads togethe
     });
   });
 });
+
+it("accepts identical rows through every save API without touching the list table", async () => {
+  const a = await seed();
+  const b = await seed("Second row", 2);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = agent["sessionList"];
+    const { redaction } = await agent["listGlobals"](false);
+    const one = (await agent["buildStoredRow"](a.cid))!;
+    const two = (await agent["buildStoredRow"](b.cid))!;
+    expect(store.putAll([one, two], 1, redaction)).toBe(2);
+    const writes = observeListWrites(state.storage.sql);
+    const snapshot = store.dirtySnapshot();
+
+    try {
+      expect(store.put(one, 1, redaction)).toBe(true);
+      const put = writes.rowsWritten();
+      writes.reset();
+      expect(store.putRebuilt(one, 1, redaction, snapshot)).toBe(true);
+      const putRebuilt = writes.rowsWritten();
+      writes.reset();
+      expect(store.putAll([one, two], 1, redaction)).toBe(2);
+      const putAll = writes.rowsWritten();
+      writes.reset();
+      expect(store.adoptLive(redaction, [one, two], true, 1, snapshot)).toBe(true);
+      expect({ put, putRebuilt, putAll, adoptLive: writes.rowsWritten() }).toEqual({
+        put: 0,
+        putRebuilt: 0,
+        putAll: 0,
+        adoptLive: 0,
+      });
+    } finally {
+      writes.restore();
+    }
+  });
+});
+
+type ColumnVariant = [
+  stale: SqlStorageValue,
+  expected: (built: BuiltSessionRow) => SqlStorageValue,
+  prepare?: (built: BuiltSessionRow) => BuiltSessionRow,
+];
+
+const columnCases: [string, ColumnVariant[]][] = [
+  ["public_id", [["other-public", ({ row }) => row.id]]],
+  [
+    "parent_id",
+    [
+      ["other-parent", () => null],
+      [
+        null,
+        () => "new-parent",
+        (built) => ({ ...built, row: { ...built.row, parentId: "new-parent" } }),
+      ],
+    ],
+  ],
+  [
+    "workspace_id",
+    [
+      ["other-workspace", () => null],
+      [null, () => "new-workspace", (built) => ({ ...built, workspaceId: "new-workspace" })],
+    ],
+  ],
+  [
+    "row_workspace",
+    [
+      ["other-workspace", () => null],
+      [
+        null,
+        () => "new-workspace",
+        (built) => ({ ...built, row: { ...built.row, workspaceId: "new-workspace" } }),
+      ],
+    ],
+  ],
+  ["running", [[1, () => 0]]],
+  ["kind", [["review", () => "session"]]],
+  ["archived", [[1, () => 0]]],
+  ["pinned", [[1, () => 0]]],
+  ["sort_at", [[-1, ({ row }) => row.updatedAt]]],
+  [
+    "pull_key",
+    [
+      ["octo/app#1", () => null],
+      [null, () => "octo/app#2", (built) => ({ ...built, pullKey: "octo/app#2" })],
+    ],
+  ],
+  [
+    "ready_expires",
+    [
+      [9_000, () => null],
+      [null, () => 10_000, (built) => ({ ...built, readyExpires: 10_000 })],
+    ],
+  ],
+  ["row", [['{"title":"Wrong title"}', ({ row }) => JSON.stringify(row)]]],
+];
+
+it.each(columnCases)(
+  "saves when only %s differs from the stored value",
+  async (column, variants) => {
+    const session = await seed();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      const store = agent["sessionList"];
+      const sql = state.storage.sql;
+      const { redaction } = await agent["listGlobals"](false);
+      const built = (await agent["buildStoredRow"](session.cid))!;
+
+      const inspect = () =>
+        sql
+          .exec(
+            `SELECT ${column} AS value, row FROM session_list WHERE conversation_id = ?`,
+            session.id,
+          )
+          .one();
+
+      for (const [stale, expected, prepare] of variants) {
+        const wanted = prepare?.(built) ?? built;
+        expect(store.put(wanted, 1, redaction)).toBe(true);
+        expect(inspect().value).toBe(expected(wanted));
+        sql.exec(
+          `UPDATE session_list SET ${column} = ? WHERE conversation_id = ?`,
+          stale,
+          session.id,
+        );
+        expect(inspect().value).toBe(stale);
+
+        if (column !== "row") expect(inspect().row).toBe(JSON.stringify(wanted.row));
+        const writes = observeListWrites(sql);
+
+        try {
+          expect(store.put(wanted, 1, redaction)).toBe(true);
+          expect(writes.rowsWritten()).toBeGreaterThan(0);
+          expect(inspect()).toEqual({ value: expected(wanted), row: JSON.stringify(wanted.row) });
+        } finally {
+          writes.restore();
+        }
+      }
+    });
+  },
+);
+
+it("preserves build and sweep timestamps on version-only and time-only saves", async () => {
+  const session = await seed();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = agent["sessionList"];
+    const sql = state.storage.sql;
+    const { redaction } = await agent["listGlobals"](false);
+    const built = (await agent["buildStoredRow"](session.cid))!;
+
+    const stamps = () =>
+      sql
+        .exec(
+          "SELECT built_version, built_at, last_checked_at FROM session_list WHERE conversation_id = ?",
+          session.id,
+        )
+        .one();
+
+    expect(store.put(built, 1, redaction, 100)).toBe(true);
+    sql.exec("UPDATE session_list SET last_checked_at = 300 WHERE conversation_id = ?", session.id);
+    const original = { built_version: 1, built_at: 100, last_checked_at: 300 };
+    expect(stamps()).toEqual(original);
+    expect(store.put(built, 2, redaction, 100)).toBe(true);
+    expect(stamps(), "only version changed").toEqual(original);
+    expect(store.put(built, 1, redaction, 200)).toBe(true);
+    expect(stamps(), "only time changed").toEqual(original);
+    expect(
+      store.put({ ...built, row: { ...built.row, title: "Changed row" } }, 3, redaction, 400),
+    ).toBe(true);
+    expect(stamps()).toEqual({ built_version: 3, built_at: 400, last_checked_at: 0 });
+  });
+});
+
+it("reaches and repairs later sweep rows despite repeated unchanged rebuilds of checked rows", async () => {
+  const sessions = [await seed("First", 1), await seed("Second", 2), await seed("Third", 3)];
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    const store = agent["sessionList"];
+    const sql = state.storage.sql;
+    const { redaction } = await agent["listGlobals"](false);
+    const rows: BuiltSessionRow[] = [];
+
+    for (const [index, session] of sessions.entries()) {
+      const built = (await agent["buildStoredRow"](session.cid))!;
+      expect(store.put(built, 1, redaction, index + 1)).toBe(true);
+      rows.push(built);
+    }
+
+    const target = sessions[2]!;
+    sql.exec(
+      "UPDATE session_list SET row = json_set(row, '$.title', ?) WHERE conversation_id = ?",
+      "Wrong stored title",
+      target.id,
+    );
+    const visited: string[] = [];
+
+    const build = async (id: ConversationId) => {
+      visited.push(String(id));
+
+      return rows.find((row) => row.conversationId === String(id)) ?? null;
+    };
+
+    for (let index = 0; index < rows.length; index++) {
+      if (index > 0) {
+        const id = sessions[index - 1]!.id;
+
+        const checkedAt = () =>
+          sql.exec("SELECT last_checked_at FROM session_list WHERE conversation_id = ?", id).one()
+            .last_checked_at;
+
+        const stamp = checkedAt();
+        expect(stamp).toBeGreaterThan(0);
+        store.markDirty(sessions.slice(0, index).map((session) => session.id));
+        await store.rebuildDirty(index + 1, redaction, -1, (cid) => agent["buildStoredRow"](cid));
+        expect(checkedAt()).toBe(stamp);
+      }
+
+      expect((await store.sweep(1, redaction, build, 1)).checked).toBe(1);
+    }
+
+    expect(visited).toEqual(sessions.map(({ id }) => id));
+    expect(store.storedRow(target.id)).toBe(JSON.stringify(rows[2]!.row));
+  });
+});
+
+it.each(["adoptLive", "rebuildDirty", "fillSlice"] as const)(
+  "%s clears both aliases up to the snapshot and rebuilds a newer mark later",
+  async (path) => {
+    const session = await seed();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      const store = agent["sessionList"];
+      const sql = state.storage.sql;
+      const { redaction } = await agent["listGlobals"](false);
+      const actual = (await agent["buildStoredRow"](session.cid))!;
+      const alias = "fixture-public-alias";
+      const built = { ...actual, row: { ...actual.row, id: alias } };
+
+      const marks = () =>
+        sql
+          .exec<{ id: string }>("SELECT id FROM session_list_dirty ORDER BY id")
+          .toArray()
+          .map(({ id }) => id);
+
+      store.adopt(redaction);
+      expect(store.put(built, 1, redaction)).toBe(true);
+      const writes = observeListWrites(sql);
+
+      try {
+        for (const racing of [false, true]) {
+          store.markDirty([alias, session.id]);
+          const snapshot = store.dirtySnapshot();
+          expect(marks()).toEqual([session.id, alias].sort());
+          writes.reset();
+
+          const build = vi.fn(async () => {
+            if (racing) store.markDirty([alias]);
+
+            return built;
+          });
+
+          if (path === "adoptLive") {
+            expect(store.adoptLive(redaction, [await build()], false, 2, snapshot)).toBe(true);
+          } else if (path === "rebuildDirty") {
+            expect(await store.rebuildDirty(2, redaction, 1, build)).toBe(1);
+          } else {
+            expect(await store.fillSlice(10, 2, redaction, build)).toBe(true);
+          }
+
+          expect(build).toHaveBeenCalledTimes(1);
+          expect(marks()).toEqual(racing ? [alias] : []);
+          expect(writes.rowsWritten()).toBe(0);
+        }
+
+        const changed = { ...built, row: { ...built.row, title: "Built after the newer mark" } };
+        const rebuild = vi.fn(async () => changed);
+        expect(await store.rebuildDirty(3, redaction, -1, rebuild)).toBe(1);
+        expect(rebuild).toHaveBeenCalledExactlyOnceWith(session.cid);
+        expect(marks()).toEqual([]);
+        expect(store.storedRow(session.id)).toBe(JSON.stringify(changed.row));
+      } finally {
+        writes.restore();
+      }
+    });
+  },
+);
